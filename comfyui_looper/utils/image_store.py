@@ -33,8 +33,9 @@ class ImageStore(ABC):
         """Check if an image exists."""
 
     @abstractmethod
-    def delete_images(self, filenames: list[str]) -> None:
-        """Delete the given image files."""
+    def move_images(self, filenames: list[str], dest_folder: str) -> None:
+        """Move images out of the store into a folder, as loose files. They must all exist.
+        If that fails, the store is left as it was."""
 
     @abstractmethod
     def copy_image_to_path(self, filename: str, dest_path: str) -> None:
@@ -82,11 +83,16 @@ class FilesystemImageStore(ImageStore):
     def has_image(self, filename: str) -> bool:
         return os.path.exists(self._path(filename))
 
-    def delete_images(self, filenames: list[str]) -> None:
-        for filename in filenames:
-            path = self._path(filename)
-            if os.path.exists(path):
-                os.remove(path)
+    def move_images(self, filenames: list[str], dest_folder: str) -> None:
+        moved = []
+        try:
+            for filename in filenames:
+                os.replace(self._path(filename), os.path.join(dest_folder, filename))
+                moved.append(filename)
+        except OSError:
+            for filename in moved:
+                os.replace(os.path.join(dest_folder, filename), self._path(filename))
+            raise
 
     def copy_image_to_path(self, filename: str, dest_path: str) -> None:
         shutil.copy(self._path(filename), dest_path)
@@ -146,18 +152,26 @@ class ZipImageStore(ImageStore):
             with zipfile.ZipFile(self._zip_path, 'r') as zf:
                 return filename in zf.namelist()
 
-    def delete_images(self, filenames: list[str]) -> None:
-        filenames_set = set(filenames)
+    def move_images(self, filenames: list[str], dest_folder: str) -> None:
+        # Nothing can be taken out of a zip file, so write a new one without these images. The
+        # old one stays in place until everything else has worked.
+        temp_path = self._zip_path + '.tmp'
+        copied = []
         with self._lock:
-            if not os.path.exists(self._zip_path):
-                return
-            temp_path = self._zip_path + '.tmp'
-            with zipfile.ZipFile(self._zip_path, 'r') as zin:
-                with zipfile.ZipFile(temp_path, 'w', compression=zipfile.ZIP_STORED) as zout:
-                    for item in zin.infolist():
-                        if item.filename not in filenames_set:
-                            zout.writestr(item, zin.read(item.filename))
-            os.replace(temp_path, self._zip_path)
+            try:
+                with zipfile.ZipFile(self._zip_path, 'r') as zin:
+                    for filename in filenames:
+                        copied.append(zin.extract(filename, dest_folder))
+                    with zipfile.ZipFile(temp_path, 'w', compression=zipfile.ZIP_STORED) as zout:
+                        for item in zin.infolist():
+                            if item.filename not in filenames:
+                                zout.writestr(item, zin.read(item.filename))
+                os.replace(temp_path, self._zip_path)
+            except OSError:
+                for path in [*copied, temp_path]:
+                    if os.path.exists(path):
+                        os.remove(path)
+                raise
 
     def copy_image_to_path(self, filename: str, dest_path: str) -> None:
         raw = self.read_image_bytes(filename)

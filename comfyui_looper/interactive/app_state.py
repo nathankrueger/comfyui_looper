@@ -1,24 +1,18 @@
 import os
 import logging
 import re
-import shutil
 import threading
-from pathlib import Path
 from typing import Optional
 
 from interactive.loop_state import LoopState
-
-from interactive.interactive_loop import interactive_looper_main
 from workflow.engine_factory import create_workflow
+from workflow.looper_workflow import looper_main, open_log, open_run
 from utils.json_spec import SettingsManager
 from utils.comfyui_client import ComfyUIClient
 from utils.image_store import ImageStore, FilesystemImageStore, ZipImageStore
-from utils.util import PROJECT_ROOT, get_default_output_folder, get_log_filename, get_loop_img_filename
+from utils.util import LOOP_IMG, PROJECT_ROOT, get_default_output_folder, get_loop_img_filename
 
 logger = logging.getLogger(__name__)
-
-LOG_BASENAME = 'looper_log.log'
-LOOP_IMG = str(PROJECT_ROOT / 'output' / 'looper.png')
 
 
 class AppState:
@@ -65,19 +59,6 @@ class AppState:
                 output_folder = get_default_output_folder(json_file)
 
             output_folder = os.path.abspath(output_folder)
-            os.makedirs(output_folder, exist_ok=True)
-
-            # Copy workflow JSON to output folder (exact byte-for-byte copy)
-            shutil.copy2(json_file, os.path.join(output_folder, Path(json_file).name))
-
-            starting_point_filename = str(Path(output_folder) / get_loop_img_filename(0))
-
-            # create the image store
-            if self._use_zip:
-                image_store = ZipImageStore(output_folder)
-            else:
-                image_store = FilesystemImageStore(output_folder)
-            self._image_store = image_store
 
             # Determine effective input image
             if input_img is not None:
@@ -86,50 +67,34 @@ class AppState:
                 effective_input_img = self._input_img
 
             engine = create_workflow(self._workflow_type, self._client)
-            no_input_image = effective_input_img is None
-            if no_input_image:
-                engine.create_blank_image_for_model([LOOP_IMG])
-            else:
-                engine.resize_images_for_model(effective_input_img, [LOOP_IMG])
-                image_store.import_from_path(LOOP_IMG, get_loop_img_filename(0))
-
-            sm = SettingsManager(json_file, self._animation_params)
-            sm.validate()
-            total_iterations = sm.get_total_iterations()
-
-            loop_state = LoopState(total_iterations=total_iterations, output_folder=output_folder, no_input_image=no_input_image)
-
-            self._launch(engine, json_file, output_folder, loop_state, image_store, no_input_image)
+            loop_state, self._image_store = open_run(
+                engine, json_file, output_folder, effective_input_img, self._animation_params, self._use_zip)
+            self._launch(engine, json_file, output_folder, loop_state, self._image_store)
 
             return {
                 'json_file': json_file,
                 'output_folder': output_folder,
-                'total_iterations': total_iterations,
+                'total_iterations': loop_state.get_total_iterations(),
             }
 
     def _launch(self, engine, json_file: str, output_folder: str, loop_state: LoopState,
-                image_store: ImageStore, no_input_image: bool, start_iter: int = 0):
+                image_store: ImageStore, start_iter: int = 0):
         """Open the log and run the loop on a background thread. Call with the lock held."""
-        log_path = os.path.join(output_folder, get_log_filename(LOG_BASENAME))
-        log_file = open(log_path, 'a', encoding='utf-8')
+        log_file = open_log(output_folder)
         if start_iter > 0:
             log_file.write(f"\n[RESUMED from image {start_iter}]\n")
             log_file.flush()
 
         def run_loop():
             try:
-                interactive_looper_main(
+                looper_main(
                     engine=engine,
                     loop_img_path=LOOP_IMG,
-                    output_folder=output_folder,
-                    json_file=json_file,
                     animation_file=self._animation_filename,
                     animation_type=self._animation_type,
-                    animation_params=self._animation_params,
                     log_file=log_file,
                     state=loop_state,
                     image_store=image_store,
-                    no_input_image=no_input_image,
                     start_iter=start_iter,
                 )
             except Exception as e:
@@ -208,14 +173,10 @@ class AppState:
             loop_state.set_latest_image_index(latest_image_index)
             loop_state.set_current_iteration(start_iter)
 
-            # Pre-populate elaborated settings and settings manager so the
-            # View tab works immediately (before the background thread starts).
-            # interactive_looper_main will redo this, which is harmless.
-            loop_state.set_settings_manager(sm)
-            loop_state.init_pre_elaborated(sm, json_file, self._animation_params)
+            loop_state.init_pre_elaborated(sm, json_file)
+            loop_state.events.add('reopen', image=start_iter + 1)
 
-            self._launch(engine, json_file, output_folder, loop_state, image_store, no_input_image,
-                         start_iter=start_iter)
+            self._launch(engine, json_file, output_folder, loop_state, image_store, start_iter=start_iter)
 
             return {
                 'json_file': json_file,

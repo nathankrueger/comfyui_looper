@@ -54,7 +54,12 @@ python scripts/generate_transform_examples.py
 ## Architecture
 
 ### Core Loop (`comfyui_looper/workflow/looper_workflow.py`)
-`looper_main()` drives the iteration loop: reads settings from JSON, evaluates expressions, applies image transforms, calls `engine.compute_iteration()`, and saves output. After all iterations, it assembles the animation.
+`looper_main()` is the only loop. Batch mode and the web UI both run it on a `LoopState`, which `open_run()` creates along with the run folder. It applies image transforms, calls `engine.compute_iteration()`, saves output and assembles the animation.
+
+- Every command (stop, restart, pause) is handled at the top of the loop.
+- Lost connections are retried with a growing delay. Any other error is shown as a warning and pauses the run, so the user can fix the cause and resume.
+- `unattended=True` (batch mode) returns when done, raises errors instead of pausing, and gives up on a lost connection after 30 minutes.
+- A restart moves the old images to `takes/<number>/` with a `take.json` that holds the overrides in force at the time. If moving fails, every image stays where it was.
 
 `WorkflowEngine` is the abstract base class. Each model engine overrides `setup()`, `compute_iteration()`, and `resize_images_for_model()`.
 
@@ -69,19 +74,20 @@ Flask-based web interface for live loop control:
 
 - **`flask_app.py`** — REST API: workflow management (list/clone/edit/delete from `data/` and `data/user/`), image management (upload/list/serve from `data/img/`), loop control (pause/resume/restart from specific frame), frame-by-frame overrides, export (GIF/MP4), and settings introspection. Serves `picker.html` (workflow selection) or `index.html` (active loop control). `/api/image/<n>?width=N` returns a small JPEG. `/api/workflows` includes each file's scenes, warnings and load error.
 - **`app_state.py`** — Thread-safe session orchestration: manages loop lifecycle, tracks current JSON file and output folder, creates image store instances.
-- **`loop_state.py`** — Thread-safe shared state between GPU loop thread and Flask: `LoopStatus` (running/paused/stopped), pause/resume synchronization, restart requests (jump to any frame), frame override accumulation, iteration timing/ETA, export status tracking, elaborated settings cache.
-- **`interactive_loop.py`** — Loop runner for the web UI. Every command (stop, rewind, pause) is handled at the top of one loop. An override that arrives while a frame is in flight causes that frame to be redone. Lost connections are retried with a growing delay. Any other error is shown as a warning and pauses the run, so the user can fix the cause and resume.
+- **`loop_state.py`** — Thread-safe shared state between the loop and Flask: `LoopStatus` (running/paused/stopped), pause/resume synchronization, restart requests (jump to any frame), overrides, iteration timing/ETA, export status tracking, elaborated settings cache. `begin_frame()` and `end_frame()` bracket each image and decide whether its result is still wanted.
 - **`static/`** — Plain HTML, CSS and JavaScript with no build step. `app.css` (colors, controls) and `common.js` (`el()`, `api()`, `post()`) are shared. `index.html` + `loop.css` + `loop.js` are the control page, `picker.html` + `picker.css` + `picker.js` the workflow list. The accent color follows `--hue`, which `loop.js` samples from the frame on screen. Build elements with `el()`, which never treats text as HTML.
 
 **Pause / Override / Restart semantics:**
 - **Pause**: The in-flight GPU iteration finishes (can't cancel remote work) but its result is discarded — not saved to disk, `latest_image_index` and `iter` don't advance.
 - **Resume** (no restart): Re-runs the discarded iteration with current (possibly overridden) settings. Never removes frames; always continues from where things left off regardless of viewed frame.
-- **Overrides**: Refused while running (409). Values are checked by `parse_overrides()` before anything changes, then saved into the run folder's workflow JSON without losing its comments. Modify pre-elaborated settings but don't trigger regeneration on their own.
-- **Restart from frame N**: Deletes images from N onward, regenerates frame N with a new seed (unless seed was explicitly overridden), then auto-resumes. N may be at most one past the latest image. Also works after the run has finished.
+- **Overrides**: Accepted at any time. If one affects the frame in flight, that frame is redone. Values are checked by `parse_overrides()` before anything changes, then saved into the run folder's workflow JSON without losing its comments. Images that already exist are not regenerated.
+- **Frame and scene overrides**: `frame_overrides` change one iteration. `scene_overrides` apply from an iteration to the end of its scene and may hold expressions. Both are keyed by iteration and laid over the elaborated workflow, which is never modified, so later scenes do not inherit them. Frame overrides win. The older `formula_overrides` (keyed by scene number) is converted on load.
+- **Restart from frame N**: Moves images from N onward to `takes/`, regenerates frame N with a new seed (unless seed was explicitly overridden), then auto-resumes. N may be at most one past the latest image. Also works after the run has finished. `/api/restart` takes `overrides` and `scene_overrides` too, and applies all of it or none of it.
+- **Events**: `events.jsonl` (`utils/event_log.py`) records every pause, change, restart and problem. Requests can carry `by` and `reason`. Without `by`, it was a person.
 - **Seeds**: No two frames of a run share a seed unless the user set it. Repeating a seed burns its noise pattern into the picture.
 
 ### Settings System (`comfyui_looper/utils/json_spec.py`)
-`LoopSettings` is a dataclass representing per-iteration config (prompts, seeds, denoise params, transforms, loras, canny, clip, etc.). Unset fields use sentinel values (`EMPTY_OBJECT`, `EMPTY_LIST`, `EMPTY_DICT`) that trigger inheritance from the previous `LoopSettings`.
+`LoopSettings` is a dataclass representing per-iteration config (prompts, seeds, denoise params, transforms, loras, canny, clip, etc.). `goal` is for whoever judges the images and is never sent to the model or changed by overrides. Read it with `SettingsManager.get_goal()`. Unset fields use sentinel values (`EMPTY_OBJECT`, `EMPTY_LIST`, `EMPTY_DICT`) that trigger inheritance from the previous `LoopSettings`.
 
 `SettingsManager` handles JSON parsing (with `//` comment stripping), backward lookup for inherited settings, and expression evaluation. It pre-evaluates all iterations during `validate()` to catch errors early. `get_warnings()` reports settings that are legal but probably mistakes, such as denoise over 1.
 
@@ -97,7 +103,7 @@ Expressions work in: `denoise_amt`, `denoise_steps`, `cfg`, `con_deltas` strengt
 
 ### Image Store (`comfyui_looper/utils/image_store.py`)
 `ImageStore` ABC with two implementations:
-- `FilesystemImageStore` — Traditional loose PNG files in output folder
+- `FilesystemImageStore` — Traditional loose PNG files in output folder. Better for runs with many restarts: the zip store rewrites the whole file each time
 - `ZipImageStore` — Thread-safe storage in a single `images.zip` file
 
 ### Audio/FFT (`comfyui_looper/utils/fft.py`)
@@ -120,4 +126,4 @@ HTTP/WebSocket client for communicating with remote ComfyUI server: image upload
 
 ## Planned
 
-`docs/ai-supervision.md` is the plan for running headless under an AI supervisor: the GPU handover between the image model and Muse (with measurements), the judging and correction rules, and the command line.
+`docs/ai-supervision.md` is the plan for running headless under an AI supervisor (phase 1 of 5 is built): the GPU handover between the image model and Muse (with measurements), the judging and correction rules, and the command line.

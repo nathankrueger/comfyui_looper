@@ -50,7 +50,8 @@ This oscillates between 8 and 11, never going below 8. Adds variety without dest
 | Field | Type | Notes |
 |-------|------|-------|
 | `loop_iterations` | int | Frames this section generates. Required per section. |
-| `seed` | int | Random seed. Omit to inherit or let randomize. |
+| `goal` | string | What must stay recognizable, e.g. `"Marge, recognizable, in a hair salon"`. For whoever judges the images; the model never sees it. Describe the subject, not the style, since distortion is the point. Default: the prompt. |
+| `seed` | int | Seed of the section's first frame only. Every other frame always gets a new one. Usually omitted. |
 | `checkpoint` | string | Model checkpoint filename. Usually only set in first section. |
 | `prompt` | string | Positive prompt. |
 | `neg_prompt` | string | Negative prompt (optional). |
@@ -63,7 +64,7 @@ This oscillates between 8 and 11, never going below 8. Adds variety without dest
 | `transforms` | list | Image transforms applied per iteration. See Transforms section. |
 
 ### Inheritance
-Fields omitted from a section inherit from the previous section. This is the primary mechanism for reducing redundancy. Only specify what changes between sections.
+Fields omitted from a section inherit from the previous section. This is the primary mechanism for reducing redundancy. Only specify what changes between sections. `goal` goes with the prompt: a section that inherits its prompt has the same goal, and a section with a new prompt and no `goal` uses that prompt.
 
 ### Comments
 JSON files support `//` line comments, which are stripped during parsing.

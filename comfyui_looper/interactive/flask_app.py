@@ -45,14 +45,15 @@ def _get_output_dir() -> str:
 
 
 def _describe_scenes(sm: SettingsManager) -> list[dict]:
-    """Where each scene starts (as an image number), how long it is, and what it shows."""
+    """Where each scene starts (as an image number), how long it is, what it shows and what it should show."""
     scenes = []
-    for ls in sm.workflow.all_settings:
+    for i, ls in enumerate(sm.workflow.all_settings):
         prompt = sm.get_setting_for_iter('prompt', ls.offset) or ''
         scenes.append({
             'start': ls.offset + 1,
             'length': ls.loop_iterations,
             'title': prompt.split(',')[0].strip()[:60],
+            'goal': sm.get_goal(i),
         })
     return scenes
 
@@ -63,6 +64,11 @@ def create_app(app_state: AppState) -> Flask:
     def _require_loop_state():
         """Return the active LoopState or None. Caller should check and return 503."""
         return app_state.get_loop_state()
+
+    def _who() -> dict:
+        """Who is asking and why, for the event log. The pages say neither, so that means a person."""
+        data = request.get_json(silent=True) or {}
+        return {'by': str(data.get('by') or 'person'), 'reason': str(data.get('reason') or '')}
 
     # --- Routing ---
 
@@ -428,7 +434,16 @@ def create_app(app_state: AppState) -> Flask:
             'warning': state.get_warning(),
             'json_name': app_state.get_current_json_name(),
             'has_input_image': state.has_input_image(),
+            'event_count': len(state.events),
         })
+
+    @app.route('/api/events')
+    def api_events():
+        """What has happened in this run, without the first `after` events."""
+        state = _require_loop_state()
+        if state is None:
+            return jsonify({'error': 'No active loop'}), 503
+        return jsonify({'events': state.events.get(request.args.get('after', 0, type=int))})
 
     @app.route('/api/scenes')
     def api_scenes():
@@ -498,8 +513,11 @@ def create_app(app_state: AppState) -> Flask:
         state = _require_loop_state()
         if state is None:
             return jsonify({'error': 'No active loop'}), 503
+        was_paused = state.get_status() == LoopStatus.PAUSED
         if not state.pause():
             return jsonify({'error': f'Nothing to pause: the loop is {state.get_status().value}'}), 409
+        if not was_paused:
+            state.events.add('pause', image=state.get_latest_image_index(), **_who())
         return jsonify({'status': 'paused'})
 
     @app.route('/api/resume', methods=['POST'])
@@ -507,11 +525,15 @@ def create_app(app_state: AppState) -> Flask:
         state = _require_loop_state()
         if state is None:
             return jsonify({'error': 'No active loop'}), 503
+        if state.get_status() == LoopStatus.PAUSED:
+            state.events.add('resume', image=state.get_latest_image_index(), **_who())
         state.resume()
         return jsonify({'status': 'resumed'})
 
     @app.route('/api/restart', methods=['POST'])
     def api_restart():
+        """Make images again from one on. `overrides` changes that image and `scene_overrides` the
+        rest of its scene, in the same step. Nothing happens unless all of it is valid."""
         state = _require_loop_state()
         if state is None:
             return jsonify({'error': 'No active loop'}), 503
@@ -523,8 +545,13 @@ def create_app(app_state: AppState) -> Flask:
             return jsonify({'error': f'from_image_index must be between 1 and {newest}'}), 400
         if state.get_status() == LoopStatus.STOPPED:
             return jsonify({'error': 'The loop has stopped'}), 409
-
-        state.request_restart(from_image_index)
+        iteration = from_image_index - 1
+        state.request_restart(
+            from_image_index,
+            frame_overrides=_check_overrides(state, iteration, data.get('overrides'), for_section=False),
+            scene_overrides=_check_overrides(state, iteration, data.get('scene_overrides'), for_section=True),
+            **_who(),
+        )
         return jsonify({'status': 'restart_requested', 'from_image_index': from_image_index})
 
     @app.route('/api/export', methods=['POST'])
@@ -678,30 +705,20 @@ def create_app(app_state: AppState) -> Flask:
             return None
         return serialize_override_value(val)
 
-    def _read_overrides(for_section: bool):
-        """Read and check an override request. Returns (state, sm, iteration, overrides).
-        Raises OverrideError, whose second argument is the HTTP status to respond with."""
-        state = _require_loop_state()
-        if state is None:
-            raise OverrideError('No active loop', 503)
-        if state.get_status() == LoopStatus.RUNNING:
-            raise OverrideError('Pause the loop before applying overrides', 409)
-        sm = state.get_settings_manager()
-        if sm is None:
-            raise OverrideError('Settings manager not ready', 503)
-        data = request.get_json()
-        iteration = data.get('iteration')
-        if not isinstance(iteration, int) or not 0 <= iteration < sm.get_total_iterations():
-            raise OverrideError(f'iteration must be between 0 and {sm.get_total_iterations() - 1}', 400)
-        raw = data.get('overrides', {})
+    def _check_overrides(state: LoopState, iteration: int, raw, for_section: bool) -> dict:
+        """Check override values and return them as typed settings, or raise OverrideError."""
+        if not raw:
+            return {}
+        if not isinstance(raw, dict):
+            raise OverrideError('Overrides must be an object: {"setting": value}')
         for key in raw:
             if key not in OVERRIDE_ALLOWED_FIELDS:
-                raise OverrideError(f'Field {key} not allowed', 400)
-        return state, sm, iteration, parse_overrides(sm, iteration, raw, for_section=for_section)
+                raise OverrideError(f'Field {key} not allowed')
+        return parse_overrides(state.get_settings_manager(), iteration, raw, for_section=for_section)
 
     @app.errorhandler(OverrideError)
     def handle_override_error(e: OverrideError):
-        return jsonify({'error': e.args[0]}), e.args[1] if len(e.args) > 1 else 400
+        return jsonify({'error': str(e)}), 400
 
     @app.route('/api/settings/<int:index>/raw')
     def api_settings_raw(index: int):
@@ -710,97 +727,65 @@ def create_app(app_state: AppState) -> Flask:
             return jsonify({'error': 'No active loop'}), 503
         if index == 0:
             return jsonify({'error': 'No settings for starting image'}), 400
-        iteration = index - 1
-        sm = state.get_settings_manager()
-        if sm is None:
-            return jsonify({'error': 'Settings manager not ready'}), 503
-        section_idx, loopsetting = sm.get_loopsettings_for_iter(iteration)
-        raw = {}
-        for field_name in OVERRIDE_ALLOWED_FIELDS:
-            raw[field_name] = _serialize_setting_val(getattr(loopsetting, field_name))
-        raw['section_idx'] = section_idx
-        raw['loop_iterations'] = loopsetting.loop_iterations
-        raw['offset'] = loopsetting.offset
-        return jsonify({'raw_settings': raw})
+        if not 1 <= index <= state.get_total_iterations():
+            return jsonify({'error': f'There is no image {index} in this run'}), 404
+        settings = state.get_raw_settings(index - 1)
+        return jsonify({'raw_settings': {name: _serialize_setting_val(settings[name]) for name in OVERRIDE_ALLOWED_FIELDS}})
 
-    @app.route('/api/override/frame', methods=['POST'])
-    def api_override_frame():
-        state, _sm, iteration, overrides = _read_overrides(for_section=False)
-        state.apply_frame_override(iteration, overrides)
+    # A change can be made at any time. If it affects the image being made, that one is made again.
+    # Images that already exist stay as they are until someone restarts from them.
+
+    @app.route('/api/override/<any(frame, scene):scope>', methods=['POST'])
+    def api_override(scope: str):
+        """Change one image, or everything from it to the end of its scene."""
+        state = _require_loop_state()
+        if state is None:
+            return jsonify({'error': 'No active loop'}), 503
+        data = request.get_json()
+        iteration, total = data.get('iteration'), state.get_total_iterations()
+        if not isinstance(iteration, int) or not 0 <= iteration < total:
+            return jsonify({'error': f'iteration must be between 0 and {total - 1}'}), 400
+        overrides = _check_overrides(state, iteration, data.get('overrides'), for_section=scope == 'scene')
+        if not overrides:
+            return jsonify({'error': 'overrides required'}), 400
+        if scope == 'scene':
+            state.apply_scene_override(iteration, overrides)
+        else:
+            state.apply_frame_override(iteration, overrides)
         state.persist_overrides()
+        changed = {name: serialize_override_value(value) for name, value in overrides.items()}
+        state.events.add('change', image=iteration + 1, **{'set_scene' if scope == 'scene' else 'set': changed}, **_who())
         return jsonify({'status': 'ok', 'iteration': iteration, 'overrides': list(overrides)})
 
-    @app.route('/api/override/formula', methods=['POST'])
-    def api_override_formula():
-        state, sm, iteration, overrides = _read_overrides(for_section=True)
-        section_idx, section = sm.get_loopsettings_for_iter(iteration)
-        for key, value in overrides.items():
-            setattr(section, key, value)
-        state.record_formula_override(section_idx, overrides)
-        state.re_elaborate_from(iteration, sm)
-        state.persist_overrides()
-        return jsonify({'status': 'ok', 'section_idx': section_idx})
-
-    @app.route('/api/override/frame/<int:iteration>', methods=['DELETE'])
-    def api_delete_frame_override(iteration: int):
+    @app.route('/api/override/<any(frame, scene):scope>/<int:iteration>', methods=['DELETE'])
+    def api_delete_override(scope: str, iteration: int):
+        """Take back a change, named by the iteration it was made at."""
         state = _require_loop_state()
         if state is None:
             return jsonify({'error': 'No active loop'}), 503
-        if state.get_status() == LoopStatus.RUNNING:
-            return jsonify({'error': 'Pause the loop before removing overrides'}), 409
-        sm = state.get_settings_manager()
-        if sm is None:
-            return jsonify({'error': 'Settings manager not ready'}), 503
-        state.remove_frame_override(iteration, sm)
-        state.persist_overrides()
+        remove = state.remove_scene_override if scope == 'scene' else state.remove_frame_override
+        if remove(iteration):
+            state.persist_overrides()
+            state.events.add('undo', image=iteration + 1, scope=scope, **_who())
         return jsonify({'status': 'ok', 'iteration': iteration})
-
-    @app.route('/api/override/formula/<int:section_idx>', methods=['DELETE'])
-    def api_delete_formula_override(section_idx: int):
-        state = _require_loop_state()
-        if state is None:
-            return jsonify({'error': 'No active loop'}), 503
-        if state.get_status() == LoopStatus.RUNNING:
-            return jsonify({'error': 'Pause the loop before removing overrides'}), 409
-        json_file = state.get_json_file()
-        animation_params = state.get_animation_params()
-        if json_file is None:
-            return jsonify({'error': 'No JSON file available'}), 500
-        sm_fresh = SettingsManager(json_file, animation_params)
-        sm_fresh.validate()
-        state.remove_formula_override(section_idx, sm_fresh)
-        state.set_settings_manager(sm_fresh)
-        state.persist_overrides()
-        return jsonify({'status': 'ok', 'section_idx': section_idx})
 
     @app.route('/api/overrides')
     def api_get_overrides():
+        """The names of the changed settings, by the iteration each change was made at."""
         state = _require_loop_state()
         if state is None:
             return jsonify({'error': 'No active loop'}), 503
-        return jsonify({
-            'overridden_frames': state.get_all_overridden_frames(),
-            'overridden_sections': state.get_all_overridden_sections(),
-        })
+        return jsonify({'frames': state.get_overridden_frames(), 'scenes': state.get_overridden_scenes()})
 
     @app.route('/api/override/reset', methods=['POST'])
     def api_override_reset():
+        """Take back every change."""
         state = _require_loop_state()
         if state is None:
             return jsonify({'error': 'No active loop'}), 503
-        if state.get_status() == LoopStatus.RUNNING:
-            return jsonify({'error': 'Pause the loop before resetting overrides'}), 409
-        json_file = state.get_json_file()
-        animation_params = state.get_animation_params()
-        if json_file is None:
-            return jsonify({'error': 'No JSON file available for reset'}), 500
-        # Create a fresh SettingsManager from the original JSON (outside the
-        # LoopState lock — SM construction & validation can be slow).
-        sm = SettingsManager(json_file, animation_params)
-        sm.validate()
-        state.set_settings_manager(sm)
-        state.reset_all_overrides(sm)
-        state.restore_clean_json()
+        state.reset_all_overrides()
+        state.persist_overrides()
+        state.events.add('undo_all', **_who())
         return jsonify({'status': 'reset'})
 
     return app

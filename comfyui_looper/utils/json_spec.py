@@ -88,6 +88,10 @@ class Canny:
 class LoopSettings:
     loop_iterations: int = 1
 
+    # What must stay recognizable in this scene, for whoever is judging the pictures. The image
+    # model never sees it. Read it with SettingsManager.get_goal(), which knows the default.
+    goal: Optional[str] = None
+
     # all of these have empty defaults -- they will grab the value from the previous LoopSettings, if available
     seed: int = field(default_factory=default_seed)
     checkpoint: Optional[str | EmptyObject] = field(default_factory=empty_object_factory)
@@ -104,8 +108,12 @@ class LoopSettings:
 
     def __post_init__(self):
         self.offset = None
+        if self.canny == []:    # an empty list also turns it off, as it does for loras and transforms
+            self.canny = None
 
     def validate(self):
+        assert self.goal is None or self.goal.strip(), "goal must not be empty"
+
         # transforms
         transform_params = [tdict for tdict in self.transforms if tdict is not None]
         Transform.validate_transformation_params(transform_params)
@@ -170,12 +178,24 @@ def _normalize_overrides(raw: Optional[dict]) -> Optional[dict[int, dict[str, An
 class Workflow:
     all_settings: list[LoopSettings]
     version: int = CURRENT_WORKFLOW_VERSION
+
+    # Changes made during a run, by iteration: to that one, or from there to the end of its scene
     frame_overrides: Optional[dict[int, dict[str, Any]]] = None
+    scene_overrides: Optional[dict[int, dict[str, Any]]] = None
+    # How older runs saved changes to a whole scene, by scene number. Turned into scene_overrides.
     formula_overrides: Optional[dict[int, dict[str, Any]]] = None
 
     def __post_init__(self):
         self.frame_overrides = _normalize_overrides(self.frame_overrides)
-        self.formula_overrides = _normalize_overrides(self.formula_overrides)
+        self.scene_overrides = _normalize_overrides(self.scene_overrides)
+        if self.formula_overrides:
+            older = {
+                sum(ls.loop_iterations for ls in self.all_settings[:scene]): changes
+                for scene, changes in _normalize_overrides(self.formula_overrides).items()
+                if scene < len(self.all_settings)
+            }
+            self.scene_overrides = {**older, **(self.scene_overrides or {})}
+        self.formula_overrides = None
 
     def get_total_iterations(self) -> int:
         cnt = 0
@@ -259,8 +279,17 @@ class SettingsManager:
         with open(log_path, 'w') as lf:
             lf.write('\n\n'.join(ls_texts))
 
-    def update_seed(self, iter: int, seed: int):
-        self.get_loopsettings_for_iter(iter)[1].seed = seed
+    def get_goal(self, scene: int) -> str:
+        """
+        What a scene should keep showing: its goal or, if it has none, its prompt. A scene with
+        neither uses the prompt of an earlier scene, so it has the goal of that scene too.
+        """
+        for ls in reversed(self.workflow.all_settings[:scene + 1]):
+            if ls.goal:
+                return ls.goal
+            if not SettingsManager.should_infer_setting(ls.prompt):
+                return ls.prompt or ''
+        return ''
 
     @staticmethod
     def should_infer_setting(setting_val: Any) -> bool:
@@ -401,12 +430,13 @@ def parse_overrides(sm: SettingsManager, iter: int, raw: dict[str, Any], for_sec
     Turn override values from JSON into typed settings, checking them the way a workflow file
     is checked, so that a mistake is reported now rather than in the middle of the run.
 
-    for_section=True keeps expressions, to be evaluated for each iteration of the section.
-    Otherwise the override is for one frame, and expressions are evaluated for that frame.
+    for_section=True keeps expressions, to be evaluated for each iteration from `iter` to the
+    end of its section. Otherwise the override is for one frame, and expressions are evaluated
+    for that frame.
     """
     section = sm.get_loopsettings_for_iter(iter)[1]
     if for_section:
-        check_iters = range(section.offset, section.offset + section.loop_iterations)
+        check_iters = range(iter, section.offset + section.loop_iterations)
     else:
         check_iters = [iter]
 

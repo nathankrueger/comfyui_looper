@@ -11,11 +11,14 @@ let minIndex = 0;           // 0 or 1, see above
 let totalImages = 0;
 let following = true;       // show new images as they arrive
 let loopStatus = '';
-let scenes = [];            // [{start, length, title}]
+let scenes = [];            // [{start, length, title, goal}]
 let loadingIndex = null;
 let settings = null;        // settings of the image on screen
-let overrides = { frames: {}, sections: {} };   // iteration or scene index -> field names
+let overrides = { frames: {}, scenes: {} };     // iteration the change was made at -> field names
+let events = [];            // what has happened in this run, oldest first
 let generation = 0;         // changes when images are remade, so stale thumbnails are not reused
+let marks = [];             // [{image, kind, text}], the small marks under the timeline
+let playing = null;         // set during playback, to a new object each time
 
 const sceneAt = image => scenes.findLastIndex(s => image >= s.start);
 
@@ -48,7 +51,6 @@ async function poll() {
         showNotice('Lost contact with the looper. Trying again.', false);
         return;
     }
-    const statusChanged = data.status !== loopStatus;
     loopStatus = data.status;
     totalImages = data.total_iterations;
     minIndex = data.has_input_image ? 0 : 1;
@@ -66,7 +68,7 @@ async function poll() {
     if (following && viewIndex !== latestIndex) show(latestIndex);
     else if ($('image-wrapper').hidden && latestIndex >= minIndex) show(viewIndex || latestIndex);
     else refresh();
-    if (statusChanged) loadOverrideList();
+    if (data.event_count !== events.length) await loadHistory();
 }
 
 function showNotice(text, isError) {
@@ -77,9 +79,10 @@ function showNotice(text, isError) {
 
 // ---------------------------------------------------------------- Picture
 
-function show(image, { keepFollowing = false } = {}) {
+function show(image) {
+    playing = null;
     viewIndex = Math.max(minIndex, Math.min(image, latestIndex));
-    if (!keepFollowing) following = viewIndex === latestIndex;
+    following = viewIndex === latestIndex;
     loadImage();
     loadSettings();
     refresh();
@@ -131,7 +134,7 @@ function refresh() {
 
     const index = sceneAt(viewIndex), scene = scenes[index];
     $('scene-pos').replaceChildren(...(scene ? [
-        `Scene ${index + 1}: `, el('b', {}, scene.title || 'untitled'),
+        `Scene ${index + 1}: `, el('b', { title: scene.title }, scene.title || 'untitled'),
         ` \u00b7 ${viewIndex - scene.start + 1} of ${scene.length}`,
     ] : viewIndex === 0 && latestIndex > 0 ? ['Starting image'] : []));
 
@@ -140,6 +143,8 @@ function refresh() {
     $('btn-scene-back').disabled = previousScene() == null;
     $('btn-scene-forward').disabled = nextScene() == null;
     $('btn-sync').disabled = following;
+    $('btn-play').disabled = latestIndex <= minIndex;
+    $('btn-play').textContent = playing ? '\u25a0 Playing' : '\u25b6\ufe0e Play';
 
     const paused = loopStatus === 'paused', stopped = loopStatus === 'stopped';
     $('btn-restart').disabled = viewIndex < 1 || stopped;
@@ -169,12 +174,17 @@ function drawTimeline() {
         const made = Math.max(0, Math.min(1, (latestIndex - scene.start + 1) / scene.length));
         box.children[i].style.setProperty('--made', made * 100 + '%');
         box.children[i].classList.toggle('current', i === current);
-        box.children[i].classList.toggle('changed', !!overrides.sections[i]);
+        box.children[i].classList.toggle('changed', Object.keys(overrides.scenes).some(n => sceneAt(Number(n) + 1) === i));
     });
     if (totalImages) {
         $('playhead').style.left = percent(Math.max(1, viewIndex) + 0.5);
-        $('timeline-marks').replaceChildren(...Object.keys(overrides.frames).map(i =>
-            el('span', { style: `left:${percent(Number(i) + 1)}`, title: `Image ${Number(i) + 1} was changed` })));
+        const by = e => e.by && e.by !== 'person' ? ` by ${e.by}` : '';
+        marks = [
+            ...events.filter(e => e.event === 'restart').map(e => ({ image: e.image, kind: 'restart', text: `rerolled from here${by(e)}` })),
+            ...events.filter(e => e.event === 'problem' && e.image).map(e => ({ image: e.image, kind: 'problem', text: 'had a problem' })),
+            ...Object.keys(overrides.frames).map(i => ({ image: Number(i) + 1, kind: 'changed', text: 'settings changed' })),
+        ];
+        $('timeline-marks').replaceChildren(...marks.map(m => el('span', { className: m.kind, style: `left:${percent(m.image)}` })));
     }
     const timeline = $('timeline');
     timeline.setAttribute('aria-valuemax', latestIndex);
@@ -187,22 +197,33 @@ function imageUnder(event) {
     return Math.max(1, Math.ceil(x * totalImages));
 }
 
+// The mark being pointed at, if the pointer is on the strip below the scenes.
+function markUnder(event) {
+    const box = $('timeline').getBoundingClientRect(), x = event.clientX - box.left;
+    if (event.clientY < $('timeline-scenes').getBoundingClientRect().bottom - 3) return null;
+    const distance = m => Math.abs((m.image - 0.5) / totalImages * box.width - x);
+    const nearest = marks.reduce((best, m) => !best || distance(m) < distance(best) ? m : best, null);
+    return nearest && distance(nearest) < 9 ? nearest : null;
+}
+
 function setupTimeline() {
     const timeline = $('timeline'), peek = $('peek');
     let peekTimer;
     timeline.addEventListener('pointerdown', e => {
         timeline.setPointerCapture(e.pointerId);
-        show(imageUnder(e));
+        show(markUnder(e)?.image ?? imageUnder(e));
     });
     timeline.addEventListener('pointermove', e => {
-        const image = imageUnder(e), scene = scenes[sceneAt(image)];
+        const mark = e.buttons ? null : markUnder(e);
+        const image = mark?.image ?? imageUnder(e), scene = scenes[sceneAt(image)];
         if (e.buttons) show(image);
         if (e.pointerType === 'touch') return;
         const width = timeline.clientWidth, x = e.clientX - timeline.getBoundingClientRect().left;
         peek.hidden = false;
         peek.style.left = Math.max(84, Math.min(width - 84, x)) + 'px';
         peek.lastChild.textContent = image > latestIndex
-            ? `${scene?.title || ''} (image ${image}, not made yet)` : `Image ${image}`;
+            ? `${scene?.title || ''} (image ${image}, not made yet)`
+            : [`Image ${image}`, ...new Set(marks.filter(m => mark && m.image === image).map(m => m.text))].join(', ');
         clearTimeout(peekTimer);
         if (image > latestIndex) peek.firstChild.hidden = true;
         else peekTimer = setTimeout(() => {
@@ -212,6 +233,41 @@ function setupTimeline() {
     });
     timeline.addEventListener('pointerleave', () => { clearTimeout(peekTimer); peek.hidden = true; });
 }
+
+// ---------------------------------------------------------------- Playback
+
+const FRAMES_AHEAD = 16;        // loaded before they are needed, to ride out a slow connection
+
+// Play from the image on screen, or from the start if that is the newest one. Playback waits for
+// a late image instead of skipping it, and ends at the newest image, which the page then follows.
+async function play() {
+    const session = playing = {};
+    const width = Math.ceil($('image-wrapper').clientWidth * devicePixelRatio);
+    const frames = new Map();   // image number -> promise of a picture that is ready to be shown
+    const load = image => {
+        if (!frames.has(image)) {
+            const picture = el('img', { id: 'main-image', alt: `Image ${image}`, src: `/api/image/${image}?width=${width}&g=${generation}` });
+            frames.set(image, picture.decode().then(() => picture, () => null));
+        }
+        return frames.get(image);
+    };
+    following = false;
+    let due = performance.now();
+    for (let image = viewIndex >= latestIndex ? minIndex : viewIndex; image <= latestIndex; image++) {
+        for (let next = image; next <= Math.min(latestIndex, image + FRAMES_AHEAD); next++) load(next);
+        const picture = await load(image);
+        frames.delete(image);
+        await new Promise(r => setTimeout(r, due - performance.now()));
+        if (playing !== session) return;
+        due = Math.max(due, performance.now() - 50) + 1000 / Number($('play-speed').value);
+        if (picture) $('main-image').replaceWith(picture);
+        viewIndex = image;
+        refresh();
+    }
+    show(viewIndex);
+}
+
+const togglePlay = () => playing ? show(viewIndex) : play();
 
 // ---------------------------------------------------------------- Transport
 
@@ -251,6 +307,12 @@ function setupTransport() {
         if (!e.repeat) keys[e.key].start();
     });
     document.addEventListener('keyup', e => keys[e.key]?.stop());
+    document.addEventListener('keydown', e => {
+        if (e.key !== ' ' || e.repeat || e.target.matches('input, textarea, select, button, summary, a') || $('export-dialog').open) return;
+        e.preventDefault();
+        if (!$('btn-play').disabled) togglePlay();
+    });
+    $('btn-play').onclick = togglePlay;
     window.addEventListener('blur', () => { back.stop(); forward.stop(); });
 
     $('btn-scene-back').onclick = () => show(previousScene());
@@ -293,13 +355,76 @@ async function command(url, body, options) {
 }
 
 const confirmReroll = image => image >= latestIndex ||
-    confirm(`Reroll from image ${image}?\n\nThis deletes images ${image} to ${latestIndex}, then makes them again with a new seed.`);
+    confirm(`Reroll from image ${image}?\n\nImages ${image} to ${latestIndex} move to the run's "takes" folder and are made again with a new seed.`);
 
 async function reroll(image) {
     if (!confirmReroll(image)) return;
     generation++;
     following = true;
     await command('/api/restart', { from_image_index: image });
+}
+
+// ---------------------------------------------------------------- History tab
+
+async function loadHistory() {
+    try {
+        const [history, changes] = await Promise.all([api('/api/events'), api('/api/overrides')]);
+        events = history.events;
+        overrides = changes;
+    } catch (e) { return; }                             // the next poll tries again
+    drawHistory();
+    drawOverrideList();
+    drawTimeline();
+}
+
+const labelOf = name => FIELDS.find(f => f.name === name)?.label.toLowerCase() || name;
+
+// "denoise 0.8, prompt". Values that are too long to show are left out.
+function describeChanges(changes = {}) {
+    return Object.entries(changes).map(([name, value]) => {
+        const text = value === null ? 'off' : typeof value === 'object' ? '' : String(round(value));
+        return labelOf(name) + (text && text.length <= 30 ? ' ' + text : '');
+    }).join(', ');
+}
+
+function sceneChangeLabel(image) {
+    const index = sceneAt(image);
+    return `Scene ${index + 1}` + (scenes[index]?.start === image ? '' : ` from image ${image}`);
+}
+
+const EVENTS = {
+    start: () => 'Started',
+    reopen: e => `Continued from image ${e.image}`,
+    pause: e => `Paused at image ${e.image}`,
+    resume: () => 'Resumed',
+    change: () => 'Changed',
+    undo: e => `Took back the changes to ${e.scope === 'scene' ? sceneChangeLabel(e.image).toLowerCase() : `image ${e.image}`}`,
+    undo_all: () => 'Took back every change',
+    restart: e => `Rerolled from image ${e.image}`,
+    problem: e => e.message,
+    complete: () => 'Finished',
+    stop: () => 'Stopped',
+};
+
+function drawHistory() {
+    const today = new Date().toDateString();
+    const when = time => {
+        const date = new Date(time), clock = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        return date.toDateString() === today ? clock : `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${clock}`;
+    };
+    $('history').replaceChildren(...events.toReversed().map(e => {
+        const text = EVENTS[e.event]?.(e) ?? e.event;
+        const who = e.by && e.by !== 'person' ? ` \u00b7 ${e.by}` : '';
+        return el('li', { className: e.event },
+            el('div', { className: 'when' }, when(e.time) + who),
+            e.image ? el('button', { className: 'link', onclick: () => show(e.image) }, text) : el('div', {}, text),
+            ...[
+                e.reason,
+                e.set && `Image ${e.image}: ${describeChanges(e.set)}`,
+                e.set_scene && `${sceneChangeLabel(e.image)}: ${describeChanges(e.set_scene)}`,
+                e.take && `${plural(e.images, 'old image')} kept in takes/${String(e.take).padStart(3, '0')}`,
+            ].filter(Boolean).map(line => el('div', { className: 'detail' }, line)));
+    }));
 }
 
 // ---------------------------------------------------------------- Settings tab
@@ -330,7 +455,9 @@ function drawSettings() {
     const list = (label, items) => items?.length ? row(label, el('ul', {}, ...items.map(([name, detail]) =>
         el('li', {}, name + ' ', el('span', {}, detail))))) : null;
     const s = settings;
+    const goal = scenes[sceneAt(viewIndex)]?.goal;
     view.replaceChildren(...[
+        goal !== s.prompt && row('Goal', goal),         // without one of its own, a scene's goal is its prompt
         row('Prompt', s.prompt),
         row('Avoid', s.neg_prompt),
         el('div', { className: 'numbers' }, row('Denoise', round(s.denoise_amt)), row('Steps', s.denoise_steps), row('CFG', round(s.cfg))),
@@ -369,7 +496,7 @@ const FIELDS = [
 ];
 const edited = new Set();       // names of fields changed since the form was last filled
 
-const isSceneMode = () => document.querySelector('input[name=override-mode]:checked').value === 'formula';
+const isSceneMode = () => document.querySelector('input[name=override-mode]:checked').value === 'scene';
 
 function markEdited(name, on = true) {
     if (on) edited.add(name); else edited.delete(name);
@@ -473,63 +600,45 @@ async function saveChanges(thenReroll) {
         const values = readForm();
         if (!Object.keys(values).length) throw new Error('Edit something first.');
         if (thenReroll && !confirmReroll(image)) return;
-        // Changes are only accepted between images. Pausing discards the one being made.
-        const wasRunning = loopStatus === 'running';
-        if (wasRunning) await post('/api/pause');
-        try {
-            await post(sceneMode ? '/api/override/formula' : '/api/override/frame', { iteration: image - 1, overrides: values });
-        } catch (e) {
-            if (wasRunning) await post('/api/resume');
-            throw e;
-        }
-        clearEdits();
         if (thenReroll) {
+            await post('/api/restart', { from_image_index: image, [sceneMode ? 'scene_overrides' : 'overrides']: values });
             generation++;
             following = true;
-            await post('/api/restart', { from_image_index: image });
-            setMessage(message, `Saved. Making images again from ${image}.`, 'success');
         } else {
-            if (wasRunning) await post('/api/resume');
-            setMessage(message, image <= latestIndex ? `Saved. Reroll from image ${image} to see the difference.` : 'Saved.', 'success');
+            await post('/api/override/' + (sceneMode ? 'scene' : 'frame'), { iteration: image - 1, overrides: values });
         }
-        await Promise.all([poll(), loadOverrideList(), loadSettings()]);
+        clearEdits();
+        setMessage(message, `Saved. ${thenReroll ? `Making images again from ${image}.` : `Reroll from image ${image} to see the difference.`}`, 'success');
+        await Promise.all([poll(), loadHistory(), loadSettings()]);
     } catch (e) {
         setMessage(message, e.message);
     }
 }
 
-async function loadOverrideList() {
-    try {
-        const data = await api('/api/overrides');
-        overrides = { frames: data.overridden_frames, sections: data.overridden_sections };
-    } catch (e) { return; }
+function drawOverrideList() {
     const entries = [
-        ...Object.entries(overrides.sections).map(([i, fields]) => ({ kind: 'formula', key: i, image: scenes[i]?.start ?? 1, label: `Scene ${Number(i) + 1}`, fields })),
-        ...Object.entries(overrides.frames).map(([i, fields]) => ({ kind: 'frame', key: i, image: Number(i) + 1, label: `Image ${Number(i) + 1}`, fields })),
+        ...Object.entries(overrides.scenes).map(([i, fields]) => ({ scope: 'scene', key: i, image: Number(i) + 1, label: sceneChangeLabel(Number(i) + 1), fields })),
+        ...Object.entries(overrides.frames).map(([i, fields]) => ({ scope: 'frame', key: i, image: Number(i) + 1, label: `Image ${Number(i) + 1}`, fields })),
     ].sort((a, b) => a.image - b.image);
-    const nameOf = f => FIELDS.find(x => x.name === f)?.label.toLowerCase() || f;
     $('override-list').hidden = !entries.length;
     $('override-list').querySelector('ul').replaceChildren(...entries.map(e => el('li', {},
-        el('button', { onclick: () => show(e.image), disabled: e.image > latestIndex }, e.label),
-        el('span', {}, e.fields.map(nameOf).join(', ')),
+        el('button', { className: 'link', onclick: () => show(e.image), disabled: e.image > latestIndex }, e.label),
+        el('span', {}, e.fields.map(labelOf).join(', ')),
         el('button', { className: 'small quiet danger', onclick: () => removeChange(e), ariaLabel: `Remove changes to ${e.label}` }, 'Remove'))));
-    drawTimeline();
 }
 
-async function whilePaused(action) {
-    const wasRunning = loopStatus === 'running';
+async function takeBack(action) {
     try {
-        if (wasRunning) await post('/api/pause');
-        try { await action(); } finally { if (wasRunning) await post('/api/resume'); }
+        await action();
         setMessage($('override-message'), '');
     } catch (e) {
         setMessage($('override-message'), e.message);
     }
-    await Promise.all([poll(), loadOverrideList(), loadSettings()]);
+    await Promise.all([poll(), loadSettings()]);
 }
 
-function removeChange({ kind, key, label }) {
-    if (confirm(`Remove the changes to ${label.toLowerCase()}?`)) whilePaused(() => api(`/api/override/${kind}/${key}`, { method: 'DELETE' }));
+function removeChange({ scope, key, label }) {
+    if (confirm(`Remove the changes to ${label.toLowerCase()}?`)) takeBack(() => api(`/api/override/${scope}/${key}`, { method: 'DELETE' }));
 }
 
 function setupForm() {
@@ -539,7 +648,7 @@ function setupForm() {
     $('btn-override-apply').onclick = () => saveChanges(false);
     $('btn-override-reroll').onclick = () => saveChanges(true);
     $('btn-override-reset').onclick = () => {
-        if (confirm('Remove every change and go back to the original workflow?')) { clearEdits(); whilePaused(() => post('/api/override/reset')); }
+        if (confirm('Remove every change and go back to the original workflow?')) { clearEdits(); takeBack(() => post('/api/override/reset')); }
     };
 }
 
@@ -672,6 +781,10 @@ function setupPreferences() {
     const quality = $('quality-select');
     quality.value = localStorage.getItem('looper-preview-quality') || 'png';
     quality.onchange = () => { localStorage.setItem('looper-preview-quality', quality.value); loadImage(true); };
+
+    const speed = $('play-speed');
+    speed.value = localStorage.getItem('looper-play-speed') || '8';
+    speed.onchange = () => localStorage.setItem('looper-play-speed', speed.value);
 
     const KEY = 'looper-img-size', wrapper = $('image-wrapper'), handle = $('resize-handle');
     const setWidth = px => {

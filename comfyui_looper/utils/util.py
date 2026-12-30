@@ -5,6 +5,8 @@ from pathlib import Path
 from PIL import Image, ImageOps
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+LOOP_IMG = str(PROJECT_ROOT / 'output' / 'looper.png')      # the image the next one is made from
+LOG_BASENAME = 'looper_log.log'
 
 def get_default_output_folder(json_file: str) -> str:
     """Name an output folder after the workflow and the current time."""

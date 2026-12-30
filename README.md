@@ -25,8 +25,10 @@ Open http://localhost:5000, pick a workflow and press **Start**. For SD3.5 or Fl
 
 While it runs you can:
 
+- **Play** the images made so far, at 4 to 24 a second. At the newest image it carries on live.
 - **Scrub** through every image on the timeline, or step with the arrow keys.
-- **Pause**, change the settings of one image or of the rest of the scene, and **reroll** from there.
+- **Change** the settings of one image or of the rest of the scene, and **reroll** from there. The images it replaces are kept in the run's `takes/` folder.
+- **Pause** whenever you like. The **History** tab lists what happened, who did it and why.
 - **Export** at any time, with music if you like.
 - **Stop** and resume the run another day.
 
@@ -40,7 +42,7 @@ While it runs you can:
 python comfyui_looper/main.py -j data/evolution.json -t mp4 -a evolution.mp4 -x frame_delay:110
 ```
 
-Images go to `output/<workflow>_<time>/`. Leave out `-i` to have the first image drawn from the prompt, or pass `-i photo.png` to start from a picture.
+Images go to `output/<workflow>_<time>/`, and the run can be opened from the browser later. If ComfyUI becomes unreachable, the run waits up to 30 minutes for it. Any other error ends it. Leave out `-i` to have the first image drawn from the prompt, or pass `-i photo.png` to start from a picture.
 
 | Option | Meaning |
 |---|---|
@@ -88,6 +90,8 @@ A workflow is a JSON file with a list of scenes. Anything a scene leaves out car
 
 `denoise_amt` matters most. Around 0.5 to 0.65 the picture evolves. Below 0.4 it barely moves. At 1 the image before is ignored completely.
 
+A scene can have a `goal`, such as `"Marge, recognizable, in a hair salon"`. It says what must stay recognizable, for whoever judges the pictures. The image model never sees it. Without one, the prompt is the goal.
+
 Scenes can also use `loras`, `canny` (keep the outlines), and `con_deltas` (push away from one idea and toward another). The files in `data/` have examples of each.
 
 ### Expressions
@@ -132,4 +136,4 @@ An AI that watches for these and fixes them is [planned](docs/ai-supervision.md)
 ./run_tests.sh
 ```
 
-The tests do not need ComfyUI or a GPU. [CLAUDE.md](CLAUDE.md) describes how the code fits together.
+The tests do not need ComfyUI or a GPU. A run's folder holds the images, a copy of the workflow with any changes made to it, `events.jsonl` with everything that happened, and `takes/`. Takes are never deleted for you, so clear out that folder if you need the space. [CLAUDE.md](CLAUDE.md) describes how the code fits together.

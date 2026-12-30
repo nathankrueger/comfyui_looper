@@ -5,7 +5,7 @@ import threading
 from unittest.mock import MagicMock
 from interactive.loop_state import (
     LoopState, LoopStatus,
-    _remove_json_field, _inject_json_field, _write_workflow_with_overrides,
+    _remove_json_field, _inject_json_field,
 )
 from utils.json_spec import LoopSettings, Canny, LoraFilter, ConDelta, SettingsManager
 
@@ -123,7 +123,7 @@ class TestLoopStateRestart:
         assert state.get_and_clear_restart_request() is None
 
         state.request_restart(5)
-        assert state.get_and_clear_restart_request() == 5
+        assert state.get_and_clear_restart_request().image == 5
 
         # Should be cleared after get
         assert state.get_and_clear_restart_request() is None
@@ -132,7 +132,7 @@ class TestLoopStateRestart:
         state = LoopState(total_iterations=10, output_folder='/tmp/test')
         state.request_restart(5)
         state.request_restart(3)
-        assert state.get_and_clear_restart_request() == 3
+        assert state.get_and_clear_restart_request().image == 3
 
     def test_resume_does_not_clear_restart_request(self):
         """Critical: resume() must NOT clear the restart request.
@@ -141,10 +141,10 @@ class TestLoopStateRestart:
         state.pause()
         state.request_restart(5)
         state.resume()
-        assert state.get_and_clear_restart_request() == 5
+        assert state.get_and_clear_restart_request().image == 5
 
 
-def _make_mock_sm(total_iterations=5, frame_overrides=None, formula_overrides=None):
+def _make_mock_sm(total_iterations=5, frame_overrides=None):
     """Create a mock SettingsManager that returns simple elaborated settings.
 
     Override dicts should use int keys and typed values (matching Workflow.__post_init__).
@@ -152,12 +152,11 @@ def _make_mock_sm(total_iterations=5, frame_overrides=None, formula_overrides=No
     sm = MagicMock()
     sm.get_total_iterations.return_value = total_iterations
     sm.workflow.frame_overrides = frame_overrides
-    sm.workflow.formula_overrides = formula_overrides
-    # Provide a real list of LoopSettings for all_settings so len() works
-    # and formula overrides can setattr on them
+    sm.workflow.scene_overrides = None
+    sm.eval_expressions.side_effect = lambda i, name, value, ls: value
     section_ls = LoopSettings(loop_iterations=total_iterations)
     section_ls.offset = 0
-    sm.workflow.all_settings = [section_ls]
+    sm.get_loopsettings_for_iter.return_value = (0, section_ls)
 
     def make_ls(i):
         ls = LoopSettings(loop_iterations=1)
@@ -184,47 +183,47 @@ class TestPreElaboratedSettings:
     def test_init_pre_elaborated(self):
         state = LoopState(total_iterations=5, output_folder='/tmp/test')
         sm = _make_mock_sm(5)
-        state.init_pre_elaborated(sm, 'test.json', {})
+        state.init_pre_elaborated(sm, 'test.json')
         for i in range(5):
-            ls = state.get_pre_elaborated(i)
+            ls = state.begin_frame(i)
             assert ls.prompt == f"prompt_{i}"
 
     def test_get_pre_elaborated_returns_deepcopy(self):
         state = LoopState(total_iterations=3, output_folder='/tmp/test')
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, 'test.json', {})
-        ls1 = state.get_pre_elaborated(0)
-        ls2 = state.get_pre_elaborated(0)
+        state.init_pre_elaborated(sm, 'test.json')
+        ls1 = state.begin_frame(0)
+        ls2 = state.begin_frame(0)
         ls1.prompt = "modified"
         assert ls2.prompt == "prompt_0"
 
     def test_apply_frame_override_persists(self):
         state = LoopState(total_iterations=3, output_folder='/tmp/test')
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, 'test.json', {})
+        state.init_pre_elaborated(sm, 'test.json')
         state.apply_frame_override(1, {'denoise_amt': 0.99})
-        ls = state.get_pre_elaborated(1)
+        ls = state.begin_frame(1)
         assert ls.denoise_amt == 0.99
         # Other frames unaffected
-        ls0 = state.get_pre_elaborated(0)
+        ls0 = state.begin_frame(0)
         assert ls0.denoise_amt == 0.5
 
     def test_override_survives_multiple_gets(self):
         """Override should persist across multiple gets (not one-shot)."""
         state = LoopState(total_iterations=3, output_folder='/tmp/test')
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, 'test.json', {})
+        state.init_pre_elaborated(sm, 'test.json')
         state.apply_frame_override(1, {'cfg': 15.0})
-        assert state.get_pre_elaborated(1).cfg == 15.0
-        assert state.get_pre_elaborated(1).cfg == 15.0
+        assert state.begin_frame(1).cfg == 15.0
+        assert state.begin_frame(1).cfg == 15.0
 
-    def test_get_all_overridden_frames(self):
+    def test_get_overridden_frames(self):
         state = LoopState(total_iterations=5, output_folder='/tmp/test')
         sm = _make_mock_sm(5)
-        state.init_pre_elaborated(sm, 'test.json', {})
+        state.init_pre_elaborated(sm, 'test.json')
         state.apply_frame_override(1, {'denoise_amt': 0.9})
         state.apply_frame_override(3, {'cfg': 10.0, 'prompt': 'new'})
-        result = state.get_all_overridden_frames()
+        result = state.get_overridden_frames()
         assert 1 in result
         assert 'denoise_amt' in result[1]
         assert 3 in result
@@ -233,7 +232,7 @@ class TestPreElaboratedSettings:
     def test_is_field_overridden(self):
         state = LoopState(total_iterations=3, output_folder='/tmp/test')
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, 'test.json', {})
+        state.init_pre_elaborated(sm, 'test.json')
         state.apply_frame_override(1, {'seed': 999})
         assert state.is_field_overridden(1, 'seed') is True
         assert state.is_field_overridden(1, 'cfg') is False
@@ -243,7 +242,7 @@ class TestPreElaboratedSettings:
         """After applying a frame override, get_settings should return the overridden value."""
         state = LoopState(total_iterations=3, output_folder='/tmp/test')
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, 'test.json', {})
+        state.init_pre_elaborated(sm, 'test.json')
         # Simulate iteration running and caching settings (as _run_iteration does)
         state.store_settings(1, '{"cfg": 7.0, "prompt": "original"}')
         assert '"cfg": 7.0' in state.get_settings(1)
@@ -256,52 +255,30 @@ class TestPreElaboratedSettings:
     def test_reset_all_overrides(self):
         state = LoopState(total_iterations=3, output_folder='/tmp/test')
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, 'test.json', {})
+        state.init_pre_elaborated(sm, 'test.json')
         state.apply_frame_override(1, {'denoise_amt': 0.99})
-        # Reset with a fresh SM
-        sm2 = _make_mock_sm(3)
-        state.reset_all_overrides(sm2)
-        ls = state.get_pre_elaborated(1)
+        state.reset_all_overrides()
+        ls = state.begin_frame(1)
         assert ls.denoise_amt == 0.5
-        assert state.get_all_overridden_frames() == {}
+        assert state.get_overridden_frames() == {}
 
-    def test_re_elaborate_preserves_frame_overrides(self):
+    def test_scene_override_keeps_frame_overrides_and_earlier_frames(self):
         state = LoopState(total_iterations=5, output_folder='/tmp/test')
-        sm = _make_mock_sm(5)
-        state.init_pre_elaborated(sm, 'test.json', {})
+        state.init_pre_elaborated(_make_mock_sm(5), 'test.json')
         state.apply_frame_override(3, {'cfg': 20.0})
-        # Re-elaborate from iter 2 onward
-        sm2 = _make_mock_sm(5)
-        state.re_elaborate_from(2, sm2)
-        # Frame 3 override should still be present
-        ls3 = state.get_pre_elaborated(3)
-        assert ls3.cfg == 20.0
-        # Frame 2 should be fresh from sm2
-        ls2 = state.get_pre_elaborated(2)
-        assert ls2.cfg == 7.0
+        state.apply_scene_override(2, {'cfg': 9.0})
+        assert [state.begin_frame(i).cfg for i in range(5)] == [7.0, 7.0, 9.0, 20.0, 9.0]
 
-    def test_re_elaborate_refreshes_view_cache(self):
+    def test_scene_override_refreshes_view_cache(self):
         state = LoopState(total_iterations=5, output_folder='/tmp/test')
-        sm = _make_mock_sm(5)
-        state.init_pre_elaborated(sm, 'test.json', {})
-        state.store_settings(2, '{"old": true}')
-        state.store_settings(3, '{"old": true}')
-        state.re_elaborate_from(2, sm)
+        state.init_pre_elaborated(_make_mock_sm(5), 'test.json')
+        for i in range(1, 4):
+            state.store_settings(i, '{"cached": true}')
+        state.apply_scene_override(2, {'cfg': 9.0})
         # Old cache is cleared, but get_settings falls back to pre-elaborated
-        settings_2 = state.get_settings(2)
-        assert settings_2 is not None
-        assert '"old"' not in settings_2
-        assert '"prompt_2"' in settings_2
-        # Frame before re-elaborate point retains its original cache
-        state.store_settings(1, '{"cached": true}')
+        assert '"prompt_2"' in state.get_settings(2)
+        # Frames before the change keep the settings they were made with
         assert state.get_settings(1) == '{"cached": true}'
-
-    def test_stores_json_file_and_params(self):
-        state = LoopState(total_iterations=3, output_folder='/tmp/test')
-        sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, '/path/to/workflow.json', {'frame_delay': '100'})
-        assert state.get_json_file() == '/path/to/workflow.json'
-        assert state.get_animation_params() == {'frame_delay': '100'}
 
 
 # --- Text manipulation tests ---
@@ -505,7 +482,7 @@ class TestOverridePersistence:
         os.makedirs(output_dir)
         state = LoopState(total_iterations=3, output_folder=output_dir)
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         state.apply_frame_override(1, {'cfg': 20.0})
         state.persist_overrides()
         output_file = os.path.join(output_dir, 'workflow.json')
@@ -514,19 +491,19 @@ class TestOverridePersistence:
             parsed = json.loads(f.read())
         assert parsed['frame_overrides']['1']['cfg'] == 20.0
 
-    def test_persist_formula_overrides(self, tmp_path):
+    def test_persist_scene_overrides(self, tmp_path):
         json_path = _write_test_json(tmp_path / 'workflow.json')
         output_dir = str(tmp_path / 'output')
         os.makedirs(output_dir)
         state = LoopState(total_iterations=3, output_folder=output_dir)
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, json_path, {})
-        state.record_formula_override(0, {'denoise_amt': 0.9})
+        state.init_pre_elaborated(sm, json_path)
+        state.apply_scene_override(0, {'denoise_amt': 0.9})
         state.persist_overrides()
         output_file = os.path.join(output_dir, 'workflow.json')
         with open(output_file) as f:
             parsed = json.loads(f.read())
-        assert parsed['formula_overrides']['0']['denoise_amt'] == 0.9
+        assert parsed['scene_overrides']['0']['denoise_amt'] == 0.9
         assert 'frame_overrides' not in parsed
 
     def test_persist_both_override_types(self, tmp_path):
@@ -535,15 +512,15 @@ class TestOverridePersistence:
         os.makedirs(output_dir)
         state = LoopState(total_iterations=3, output_folder=output_dir)
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         state.apply_frame_override(1, {'cfg': 20.0})
-        state.record_formula_override(0, {'denoise_amt': 0.8})
+        state.apply_scene_override(0, {'denoise_amt': 0.8})
         state.persist_overrides()
         output_file = os.path.join(output_dir, 'workflow.json')
         with open(output_file) as f:
             parsed = json.loads(f.read())
         assert parsed['frame_overrides']['1']['cfg'] == 20.0
-        assert parsed['formula_overrides']['0']['denoise_amt'] == 0.8
+        assert parsed['scene_overrides']['0']['denoise_amt'] == 0.8
 
     def test_persist_preserves_comments(self, tmp_path):
         json_path = _write_test_json(tmp_path / 'workflow.json', COMMENTED_JSON)
@@ -551,7 +528,7 @@ class TestOverridePersistence:
         os.makedirs(output_dir)
         state = LoopState(total_iterations=3, output_folder=output_dir)
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         state.apply_frame_override(0, {'cfg': 10.0})
         state.persist_overrides()
         output_file = os.path.join(output_dir, 'workflow.json')
@@ -567,7 +544,7 @@ class TestOverridePersistence:
         os.makedirs(output_dir)
         state = LoopState(total_iterations=3, output_folder=output_dir)
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         state.apply_frame_override(2, {'cfg': 20.0, 'prompt': 'new prompt'})
         state.persist_overrides()
         output_file = os.path.join(output_dir, 'workflow.json')
@@ -583,10 +560,10 @@ class TestOverridePersistence:
         os.makedirs(output_dir)
         state = LoopState(total_iterations=3, output_folder=output_dir)
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         # Apply new overrides (different from what's in the file)
         state.apply_frame_override(0, {'denoise_amt': 0.1})
-        state.record_formula_override(0, {'cfg': 99.0})
+        state.apply_scene_override(0, {'cfg': 99.0})
         state.persist_overrides()
         output_file = os.path.join(output_dir, 'workflow.json')
         with open(output_file) as f:
@@ -594,30 +571,12 @@ class TestOverridePersistence:
         parsed = json.loads(_strip_comments(text))
         # New overrides present
         assert parsed['frame_overrides']['0']['denoise_amt'] == 0.1
-        assert parsed['formula_overrides']['0']['cfg'] == 99.0
+        assert parsed['scene_overrides']['0']['cfg'] == 99.0
+        assert 'formula_overrides' not in parsed
         # Old overrides gone
         assert '1' not in parsed.get('frame_overrides', {})
         # Comments outside overrides preserved
         assert '// Top comment' in text
-
-    def test_restore_clean_json_fresh_start(self, tmp_path):
-        """restore_clean_json re-copies from original when json_file != output copy."""
-        json_path = _write_test_json(tmp_path / 'workflow.json')
-        output_dir = str(tmp_path / 'output')
-        os.makedirs(output_dir)
-        state = LoopState(total_iterations=3, output_folder=output_dir)
-        sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, json_path, {})
-        state.apply_frame_override(0, {'cfg': 10.0})
-        state.persist_overrides()
-        output_file = os.path.join(output_dir, 'workflow.json')
-        assert os.path.exists(output_file)
-        # restore should re-copy from original (no override fields)
-        state.restore_clean_json()
-        assert os.path.exists(output_file)
-        with open(output_file) as f:
-            text = f.read()
-        assert 'frame_overrides' not in text
 
     def test_persist_empty_restores_clean(self, tmp_path):
         """Persisting with no overrides restores a clean JSON (no override fields)."""
@@ -626,15 +585,14 @@ class TestOverridePersistence:
         os.makedirs(output_dir)
         state = LoopState(total_iterations=3, output_folder=output_dir)
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         # Create a file with overrides first
         state.apply_frame_override(0, {'cfg': 10.0})
         state.persist_overrides()
         output_file = os.path.join(output_dir, 'workflow.json')
         assert os.path.exists(output_file)
         # Reset clears overrides, then persist should restore clean JSON
-        sm2 = _make_mock_sm(3)
-        state.reset_all_overrides(sm2)
+        state.reset_all_overrides()
         state.persist_overrides()
         assert os.path.exists(output_file)
         with open(output_file) as f:
@@ -648,7 +606,7 @@ class TestOverridePersistence:
         os.makedirs(output_dir)
         state = LoopState(total_iterations=3, output_folder=output_dir)
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         state.apply_frame_override(0, {
             'canny': Canny(low_thresh=0.1, high_thresh=0.5, strength=0.8),
             'loras': [LoraFilter(lora_path='test.safetensors', lora_strength=0.5)],
@@ -669,7 +627,7 @@ class TestOverridePersistence:
         os.makedirs(output_dir)
         state = LoopState(total_iterations=3, output_folder=output_dir)
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         state.apply_frame_override(0, {'cfg': 10.0})
         state.persist_overrides()
         assert os.path.exists(os.path.join(output_dir, 'my_custom_workflow.json'))
@@ -680,17 +638,17 @@ class TestLoadOverridesFromWorkflow:
         """JSON with frame_overrides should apply them to pre-elaborated settings."""
         sm = _make_mock_sm(3, frame_overrides={1: {'cfg': 99.0}})
         state = LoopState(total_iterations=3, output_folder=str(tmp_path))
-        state.init_pre_elaborated(sm, 'test.json', {})
-        ls = state.get_pre_elaborated(1)
+        state.init_pre_elaborated(sm, 'test.json')
+        ls = state.begin_frame(1)
         assert ls.cfg == 99.0
         # Other frames unaffected
-        assert state.get_pre_elaborated(0).cfg == 7.0
+        assert state.begin_frame(0).cfg == 7.0
         # Tracked as overridden
         assert state.is_field_overridden(1, 'cfg')
         assert not state.is_field_overridden(0, 'cfg')
 
     def test_init_loads_formula_overrides(self, tmp_path):
-        """JSON with formula_overrides should apply them to SM sections before elaboration."""
+        """Runs from before scene_overrides saved these by scene number."""
         json_text = """{
     "all_settings": [
         {
@@ -712,15 +670,12 @@ class TestLoadOverridesFromWorkflow:
         json_path = _write_test_json(tmp_path / 'workflow.json', json_text)
         sm = SettingsManager(json_path, {})
         state = LoopState(total_iterations=3, output_folder=str(tmp_path))
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         # All frames in section 0 should have the formula override applied
         for i in range(3):
-            ls = state.get_pre_elaborated(i)
+            ls = state.begin_frame(i)
             assert ls.cfg == 99.0, f"Frame {i} cfg should be 99.0"
-        # Formula overrides should be tracked
-        sections = state.get_all_overridden_sections()
-        assert 0 in sections
-        assert 'cfg' in sections[0]
+        assert state.get_overridden_scenes() == {0: ['cfg']}
 
     def test_init_loads_both_override_types(self, tmp_path):
         """Formula applied first (to SM), then frame applied after elaboration."""
@@ -750,30 +705,21 @@ class TestLoadOverridesFromWorkflow:
         json_path = _write_test_json(tmp_path / 'workflow.json', json_text)
         sm = SettingsManager(json_path, {})
         state = LoopState(total_iterations=3, output_folder=str(tmp_path))
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         # Frame 0 and 2: formula override (50.0)
-        assert state.get_pre_elaborated(0).cfg == 50.0
-        assert state.get_pre_elaborated(2).cfg == 50.0
+        assert state.begin_frame(0).cfg == 50.0
+        assert state.begin_frame(2).cfg == 50.0
         # Frame 1: frame override wins over formula (99.0)
-        assert state.get_pre_elaborated(1).cfg == 99.0
+        assert state.begin_frame(1).cfg == 99.0
 
-    def test_formula_override_tracked_in_state(self):
-        sm = _make_mock_sm(3, formula_overrides={0: {'denoise_amt': 0.9}})
+    def test_reset_clears_everything(self):
         state = LoopState(total_iterations=3, output_folder='/tmp/test')
-        state.init_pre_elaborated(sm, 'test.json', {})
-        sections = state.get_all_overridden_sections()
-        assert 0 in sections
-        assert 'denoise_amt' in sections[0]
-
-    def test_reset_clears_formula_overrides(self):
-        sm = _make_mock_sm(3, formula_overrides={0: {'denoise_amt': 0.9}})
-        state = LoopState(total_iterations=3, output_folder='/tmp/test')
-        state.init_pre_elaborated(sm, 'test.json', {})
-        assert state.get_all_overridden_sections() != {}
-        sm2 = _make_mock_sm(3)
-        state.reset_all_overrides(sm2)
-        assert state.get_all_overridden_sections() == {}
-        assert state.get_all_overridden_frames() == {}
+        state.init_pre_elaborated(_make_mock_sm(3, frame_overrides={1: {'cfg': 1.0}}), 'test.json')
+        state.apply_scene_override(0, {'denoise_amt': 0.9})
+        state.reset_all_overrides()
+        assert state.get_overridden_scenes() == state.get_overridden_frames() == {}
+        assert state.begin_frame(1).denoise_amt == 0.5
+        assert state.begin_frame(1).cfg == 7.0
 
 
 class TestOverrideSerdesIntegration:
@@ -788,7 +734,7 @@ class TestOverrideSerdesIntegration:
         # Phase 1: apply complex overrides and persist
         state = LoopState(total_iterations=3, output_folder=output_dir)
         sm = _make_mock_sm(3)
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         state.apply_frame_override(0, {
             'canny': Canny(low_thresh=0.1, high_thresh=0.5, strength=0.8),
             'loras': [LoraFilter('test.safetensors', 0.75)],
@@ -800,9 +746,9 @@ class TestOverrideSerdesIntegration:
         output_file = os.path.join(output_dir, 'workflow.json')
         sm2 = SettingsManager(output_file, {})
         state2 = LoopState(total_iterations=3, output_folder=output_dir)
-        state2.init_pre_elaborated(sm2, output_file, {})
+        state2.init_pre_elaborated(sm2, output_file)
 
-        ls = state2.get_pre_elaborated(0)
+        ls = state2.begin_frame(0)
         assert isinstance(ls.canny, Canny)
         assert ls.canny == Canny(low_thresh=0.1, high_thresh=0.5, strength=0.8)
         assert len(ls.loras) == 1
@@ -812,8 +758,8 @@ class TestOverrideSerdesIntegration:
         assert isinstance(ls.con_deltas[0], ConDelta)
         assert ls.con_deltas[0] == ConDelta(pos='bright', neg='dark', strength=3.0)
 
-    def test_persist_load_roundtrip_formula_overrides(self, tmp_path):
-        """Persist formula overrides with complex types, load back, verify applied to all frames."""
+    def test_persist_load_roundtrip_scene_overrides(self, tmp_path):
+        """Persist scene overrides with complex types, load back, verify applied to all frames."""
         json_text = """{
     "all_settings": [
         {
@@ -834,23 +780,21 @@ class TestOverrideSerdesIntegration:
         # Phase 1: apply formula override with complex type and persist
         sm = SettingsManager(json_path, {})
         state = LoopState(total_iterations=3, output_folder=output_dir)
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         canny_override = Canny(low_thresh=0.2, high_thresh=0.6, strength=0.9)
-        setattr(sm.workflow.all_settings[0], 'canny', canny_override)
-        state.record_formula_override(0, {'canny': canny_override})
-        state.re_elaborate_from(0, sm)
+        state.apply_scene_override(0, {'canny': canny_override})
         state.persist_overrides()
 
         # Phase 2: load and verify formula override applied to all frames
         output_file = os.path.join(output_dir, 'workflow.json')
         sm2 = SettingsManager(output_file, {})
         state2 = LoopState(total_iterations=3, output_folder=output_dir)
-        state2.init_pre_elaborated(sm2, output_file, {})
+        state2.init_pre_elaborated(sm2, output_file)
         for i in range(3):
-            ls = state2.get_pre_elaborated(i)
+            ls = state2.begin_frame(i)
             assert isinstance(ls.canny, Canny), f"Frame {i}: canny should be Canny"
             assert ls.canny == canny_override, f"Frame {i}: canny value mismatch"
-        assert 0 in state2.get_all_overridden_sections()
+        assert state2.get_overridden_scenes() == {0: ['canny']}
 
     def test_repeated_persist_load_cycle(self, tmp_path):
         """Override -> persist -> load -> override again -> persist -> load -> verify."""
@@ -862,15 +806,15 @@ class TestOverrideSerdesIntegration:
         # Cycle 1: override cfg on frame 1
         sm = _make_mock_sm(3)
         state = LoopState(total_iterations=3, output_folder=output_dir)
-        state.init_pre_elaborated(sm, json_path, {})
+        state.init_pre_elaborated(sm, json_path)
         state.apply_frame_override(1, {'cfg': 20.0})
         state.persist_overrides()
 
         # Cycle 1 verify: load and check
         sm2 = SettingsManager(output_file, {})
         state2 = LoopState(total_iterations=3, output_folder=output_dir)
-        state2.init_pre_elaborated(sm2, output_file, {})
-        assert state2.get_pre_elaborated(1).cfg == 20.0
+        state2.init_pre_elaborated(sm2, output_file)
+        assert state2.begin_frame(1).cfg == 20.0
 
         # Cycle 2: add a canny override on frame 0 (from loaded state)
         state2.apply_frame_override(0, {
@@ -881,10 +825,10 @@ class TestOverrideSerdesIntegration:
         # Cycle 2 verify: load and check both overrides survived
         sm3 = SettingsManager(output_file, {})
         state3 = LoopState(total_iterations=3, output_folder=output_dir)
-        state3.init_pre_elaborated(sm3, output_file, {})
-        assert state3.get_pre_elaborated(1).cfg == 20.0
-        assert isinstance(state3.get_pre_elaborated(0).canny, Canny)
-        assert state3.get_pre_elaborated(0).canny == Canny(low_thresh=0.3, high_thresh=0.7, strength=1.0)
+        state3.init_pre_elaborated(sm3, output_file)
+        assert state3.begin_frame(1).cfg == 20.0
+        assert isinstance(state3.begin_frame(0).canny, Canny)
+        assert state3.begin_frame(0).canny == Canny(low_thresh=0.3, high_thresh=0.7, strength=1.0)
 
         # Cycle 3: override frame 1 cfg again with a different value
         state3.apply_frame_override(1, {'cfg': 42.0})
@@ -892,9 +836,9 @@ class TestOverrideSerdesIntegration:
 
         sm4 = SettingsManager(output_file, {})
         state4 = LoopState(total_iterations=3, output_folder=output_dir)
-        state4.init_pre_elaborated(sm4, output_file, {})
-        assert state4.get_pre_elaborated(1).cfg == 42.0
-        assert state4.get_pre_elaborated(0).canny == Canny(low_thresh=0.3, high_thresh=0.7, strength=1.0)
+        state4.init_pre_elaborated(sm4, output_file)
+        assert state4.begin_frame(1).cfg == 42.0
+        assert state4.begin_frame(0).canny == Canny(low_thresh=0.3, high_thresh=0.7, strength=1.0)
 
 
 @pytest.mark.parametrize('text', [

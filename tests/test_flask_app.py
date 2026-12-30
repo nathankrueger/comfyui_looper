@@ -201,7 +201,7 @@ class TestRestartEndpoint:
             # State should be RUNNING (resume was called to unblock the loop)
             assert state.get_status() == LoopStatus.RUNNING
             # But the restart request should still be set
-            assert state.get_and_clear_restart_request() == 3
+            assert state.get_and_clear_restart_request().image == 3
 
 
 @pytest.fixture
@@ -215,54 +215,12 @@ def app_with_overrides(tmp_path):
     os.makedirs(output_dir)
     state = LoopState(total_iterations=10, output_folder=output_dir)
     sm = SettingsManager(json_path, {})
-    state.init_pre_elaborated(sm, json_path, {})
-    state.set_settings_manager(sm)
+    state.init_pre_elaborated(sm, json_path)
     image_store = FilesystemImageStore(output_dir)
     app_state = _TestAppState(state, image_store=image_store)
     app = create_app(app_state)
     app.config['TESTING'] = True
     return app, state
-
-
-class TestOverridePauseCheck:
-    def test_frame_override_rejected_when_running(self, app_with_overrides):
-        app, state = app_with_overrides
-        # State is RUNNING by default
-        with app.test_client() as client:
-            resp = client.post('/api/override/frame',
-                data=json.dumps({'iteration': 1, 'overrides': {'cfg': 10.0}}),
-                content_type='application/json')
-            assert resp.status_code == 409
-            data = resp.get_json()
-            assert 'Pause' in data['error']
-
-    def test_frame_override_accepted_when_paused(self, app_with_overrides):
-        app, state = app_with_overrides
-        state.pause()
-        with app.test_client() as client:
-            resp = client.post('/api/override/frame',
-                data=json.dumps({'iteration': 1, 'overrides': {'cfg': 10.0}}),
-                content_type='application/json')
-            assert resp.status_code == 200
-
-    def test_formula_override_rejected_when_running(self, app_with_overrides):
-        app, state = app_with_overrides
-        with app.test_client() as client:
-            resp = client.post('/api/override/formula',
-                data=json.dumps({'iteration': 1, 'overrides': {'cfg': '7.0'}}),
-                content_type='application/json')
-            assert resp.status_code == 409
-            data = resp.get_json()
-            assert 'Pause' in data['error']
-
-    def test_formula_override_accepted_when_paused(self, app_with_overrides):
-        app, state = app_with_overrides
-        state.pause()
-        with app.test_client() as client:
-            resp = client.post('/api/override/formula',
-                data=json.dumps({'iteration': 1, 'overrides': {'cfg': '7.0'}}),
-                content_type='application/json')
-            assert resp.status_code == 200
 
 
 def _post(client, url, **body):
@@ -284,24 +242,36 @@ class TestOverrideValidation:
         ({'prompt': 7}, 'prompt'),
         ({'nonsense': 1}, 'not allowed'),
     ])
-    @pytest.mark.parametrize('mode', ['frame', 'formula'])
+    @pytest.mark.parametrize('mode', ['frame', 'scene'])
     def test_bad_values_are_rejected_and_nothing_changes(self, app_with_overrides, mode, overrides, message):
         app, state = app_with_overrides
         state.pause()
-        before = state.get_pre_elaborated(1).to_dict()
+        before = state.begin_frame(1).to_dict()
         with app.test_client() as client:
             status, data = _post(client, f'/api/override/{mode}', iteration=1, overrides=overrides)
         assert status == 400
         assert message in data['error']
-        assert state.get_pre_elaborated(1).to_dict() == before
+        assert state.begin_frame(1).to_dict() == before
+
+    def test_bad_change_in_a_restart_stops_all_of_it(self, app_with_overrides):
+        """The good half must not be applied, and nothing may be made again."""
+        app, state = app_with_overrides
+        state.set_latest_image_index(5)
+        with app.test_client() as client:
+            for changes in ({'overrides': {'cfg': 5}, 'scene_overrides': {'denoise_amt': 'q'}},
+                            {'overrides': {'goal': 'a dog'}, 'scene_overrides': {'cfg': 5}},
+                            {'overrides': {'loop_iterations': 500}}, {'scene_overrides': 'cfg=5'}):
+                assert _post(client, '/api/restart', from_image_index=3, **changes)[0] == 400
+        assert state.get_and_clear_restart_request() is None
+        assert state.get_overridden_frames() == state.get_overridden_scenes() == {}
 
     def test_expression_in_a_frame_override_is_evaluated_for_that_frame(self, app_with_overrides):
         app, state = app_with_overrides
         state.pause()
         with app.test_client() as client:
             assert _post(client, '/api/override/frame', iteration=4, overrides={'denoise_amt': '0.1*n'})[0] == 200
-        assert state.get_pre_elaborated(4).denoise_amt == 0.4
-        assert state.get_pre_elaborated(5).denoise_amt == 0.5
+        assert state.begin_frame(4).denoise_amt == 0.4
+        assert state.begin_frame(5).denoise_amt == 0.5
 
     def test_iteration_out_of_range(self, app_with_overrides):
         app, state = app_with_overrides
@@ -400,8 +370,49 @@ class TestWhatThePagesNeed:
         for name, settings in files.items():
             (tmp_path / 'data' / name).write_text(json.dumps({'all_settings': settings, 'version': 1}))
         found = {w['name']: w for w in app.test_client().get('/api/workflows').get_json()['workflows']}
-        assert found['good.json']['scenes'] == [{'start': 1, 'length': 4, 'title': 'a cat'}]
+        assert found['good.json']['scenes'] == [{'start': 1, 'length': 4, 'title': 'a cat', 'goal': 'a cat, vivid'}]
         assert (found['good.json']['error'], found['good.json']['warnings']) == (None, [])
         assert 'nope' in found['broken.json']['error']
         assert found['hot.json']['error'] is None
         assert found['hot.json']['warnings'][0].startswith('Scene 2: denoise reaches 1.90')
+
+
+@pytest.mark.filterwarnings("ignore")
+class TestChangesAndEvents:
+    def test_changes_are_accepted_while_running_and_can_be_taken_back(self, app_with_overrides):
+        app, state = app_with_overrides
+        client = app.test_client()
+        assert state.get_status() == LoopStatus.RUNNING
+        assert _post(client, '/api/override/frame', iteration=1, overrides={'cfg': 10})[0] == 200
+        assert _post(client, '/api/override/scene', iteration=4, overrides={'denoise_amt': '0.1 + 0.1*(n-offset)'})[0] == 200
+        assert client.get('/api/overrides').get_json() == {'frames': {'1': ['cfg']}, 'scenes': {'4': ['denoise_amt']}}
+        assert [round(state.begin_frame(i).denoise_amt, 3) for i in (3, 4, 5)] == [0.5, 0.5, 0.6]
+        assert client.get('/api/settings/6/raw').get_json()['raw_settings']['denoise_amt'] == '0.1 + 0.1*(n-offset)'
+        assert client.get('/api/settings/4/raw').get_json()['raw_settings']['denoise_amt'] == 0.5
+        for url in ('/api/override/scene/4', '/api/override/scene/4', '/api/override/frame/1'):
+            assert client.delete(url).status_code == 200
+        assert client.get('/api/overrides').get_json() == {'frames': {}, 'scenes': {}}
+        kinds = [(e['event'], e['image'], e['by']) for e in client.get('/api/events').get_json()['events']]
+        assert kinds == [('change', 2, 'person'), ('change', 5, 'person'), ('undo', 5, 'person'), ('undo', 2, 'person')]
+
+    def test_restart_with_changes(self, app_with_overrides):
+        app, state = app_with_overrides
+        state.set_latest_image_index(5)
+        client = app.test_client()
+        status, _ = _post(client, '/api/restart', from_image_index=3, overrides={'denoise_amt': 0.8},
+                          scene_overrides={'cfg': 8}, reason='lost the subject', by='muse')
+        assert status == 200
+        assert (state.begin_frame(2).denoise_amt, state.begin_frame(9).denoise_amt, state.begin_frame(9).cfg) == (0.8, 0.5, 8)
+        request = state.get_and_clear_restart_request()
+        assert request.image == 3
+        assert request.details == {'set': {'denoise_amt': 0.8}, 'set_scene': {'cfg': 8}, 'by': 'muse', 'reason': 'lost the subject'}
+        assert request.overrides_before == {'scene_overrides': {}, 'frame_overrides': {}}
+
+    def test_pausing_twice_is_one_event(self, app_with_overrides):
+        app, _ = app_with_overrides
+        client = app.test_client()
+        for url in ('/api/pause', '/api/pause', '/api/resume', '/api/resume'):
+            assert client.post(url).status_code == 200
+        assert [e['event'] for e in client.get('/api/events').get_json()['events']] == ['pause', 'resume']
+        assert client.get('/api/status').get_json()['event_count'] == 2
+        assert len(client.get('/api/events?after=1').get_json()['events']) == 1

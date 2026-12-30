@@ -61,10 +61,19 @@
                     <button class="icon" id="btn-forward" title="Next image (right arrow). Hold to keep going." aria-label="Next image">&rsaquo;</button>
                     <button class="icon" id="btn-scene-forward" title="Next scene" aria-label="Next scene">&raquo;</button>
                 </div>
+                <div class="group playback">
+                    <button id="btn-play" title="Play the images made so far (space)">&#9654;&#65038; Play</button>
+                    <select id="play-speed" title="Playback speed, in images per second" aria-label="Playback speed">
+                        <option value="4">4 fps</option>
+                        <option value="8" selected>8 fps</option>
+                        <option value="12">12 fps</option>
+                        <option value="24">24 fps</option>
+                    </select>
+                </div>
                 <div id="scene-pos"></div>
                 <div class="group actions">
                     <button id="btn-sync" title="Jump to the newest image and follow new ones as they arrive">Latest</button>
-                    <button id="btn-restart" title="Delete this image and all later ones, then make it again with a new seed">Reroll</button>
+                    <button id="btn-restart" title="Make this image and all later ones again with a new seed. The old ones are kept in the run's takes folder.">Reroll</button>
                     <button id="btn-pause" class="primary">Pause</button>
                     <button id="btn-resume" class="primary" hidden>Resume</button>
                 </div>
@@ -75,6 +84,7 @@
             <div class="tabs" role="tablist">
                 <button role="tab" data-tab="view" aria-selected="true">Settings</button>
                 <button role="tab" data-tab="override" aria-selected="false">Change</button>
+                <button role="tab" data-tab="history" aria-selected="false">History</button>
             </div>
 
             <div id="tab-view" class="tab-content" role="tabpanel">
@@ -88,7 +98,7 @@
             <div id="tab-override" class="tab-content" role="tabpanel" hidden>
                 <fieldset class="scope">
                     <label><input type="radio" name="override-mode" value="frame" checked><span>Image <span id="override-frame-label">?</span> only</span></label>
-                    <label><input type="radio" name="override-mode" value="formula"><span>Rest of this scene</span></label>
+                    <label><input type="radio" name="override-mode" value="scene"><span>Rest of this scene</span></label>
                 </fieldset>
                 <div id="override-fields"></div>
                 <div id="override-message" role="status"></div>
@@ -103,7 +113,10 @@
                     <button id="btn-override-reset" class="small quiet danger">Remove all</button>
                 </div>
             </div>
-            <footer><a href="https://github.com/nathankrueger/comfyui_looper" target="_blank" rel="noopener">GitHub</a></footer>
+
+            <div id="tab-history" class="tab-content" role="tabpanel" hidden>
+                <ol id="history"></ol>
+            </div>
         </aside>
     </main>
 

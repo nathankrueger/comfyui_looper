@@ -52,12 +52,15 @@ def test_has_image(store):
     assert store.has_image('exists.png')
 
 
-def test_delete_images(store):
+def test_move_images(store, tmp_path):
     store.write_image('img_001.png', _make_test_image())
     store.write_image('img_002.png', _make_test_image())
     store.write_image('img_003.png', _make_test_image())
 
-    store.delete_images(['img_002.png', 'img_003.png'])
+    dest = tmp_path / 'dest'
+    dest.mkdir()
+    store.move_images(['img_002.png', 'img_003.png'], str(dest))
+    assert sorted(p.name for p in dest.iterdir()) == ['img_002.png', 'img_003.png']
 
     assert store.has_image('img_001.png')
     assert not store.has_image('img_002.png')

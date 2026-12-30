@@ -179,7 +179,7 @@ def test_serdes_workflow_with_overrides():
     test_json = w.to_json(indent=4)
     clone = Workflow.schema().loads(test_json)
     assert clone.frame_overrides == {1: {'cfg': 20.0}}
-    assert clone.formula_overrides == {0: {'denoise_amt': 0.8}}
+    assert clone.scene_overrides == {0: {'denoise_amt': 0.8}}   # the older field is converted
     assert clone.version == 1
     assert len(clone.all_settings) == 1
 
@@ -310,3 +310,38 @@ def test_denoise_over_one_gives_a_warning(tmp_path, second_scene, expected):
         assert warnings_found == []
     else:
         assert len(warnings_found) == 1 and warnings_found[0].startswith('Scene 2') and expected in warnings_found[0]
+
+
+def test_goals(tmp_path):
+    """A goal goes with a prompt: a scene that reuses the prompt of an earlier scene has its goal too."""
+    path = tmp_path / 'w.json'
+    path.write_text(json.dumps({'version': 1, 'all_settings': [
+        {'prompt': 'marge, salon, vivid', 'goal': 'Marge, recognizable'},
+        {'cfg': 9.0},
+        {'prompt': 'a donut'},
+        {'cfg': 5.0},
+        {'goal': 'a donut with a face'},
+    ]}))
+    sm = SettingsManager(str(path), {})
+    sm.validate()
+    assert [sm.get_goal(i) for i in range(5)] == [
+        'Marge, recognizable', 'Marge, recognizable', 'a donut', 'a donut', 'a donut with a face']
+
+
+def test_scene_change_is_only_checked_where_it_applies(tmp_path):
+    path = tmp_path / 'w.json'
+    path.write_text(json.dumps({'version': 1, 'all_settings': [{'loop_iterations': 10}]}))
+    sm = SettingsManager(str(path), {})
+    assert parse_overrides(sm, 5, {'cfg': 'sqrt(n - 5)'}, for_section=True) == {'cfg': 'sqrt(n - 5)'}
+    with pytest.raises(OverrideError):
+        parse_overrides(sm, 4, {'cfg': 'sqrt(n - 5)'}, for_section=True)
+
+
+def test_empty_list_turns_canny_off(tmp_path):
+    path = tmp_path / 'w.json'
+    canny = {'low_thresh': 0.1, 'high_thresh': 0.5, 'strength': 0.7}
+    path.write_text(json.dumps({'version': 1, 'all_settings': [{'canny': canny}, {}, {'canny': []}, {}]}))
+    sm = SettingsManager(str(path), {})
+    sm.validate()
+    assert [sm.get_elaborated_loopsettings_for_iter(i).canny for i in range(4)] == [Canny(**canny)] * 2 + [None] * 2
+    assert parse_overrides(sm, 0, {'canny': []}, for_section=False) == {'canny': None}

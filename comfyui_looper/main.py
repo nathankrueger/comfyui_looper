@@ -11,22 +11,13 @@ logging.basicConfig(
 )
 
 from workflow.engine_factory import get_all_workflows, create_workflow
-from workflow.looper_workflow import looper_main
+from workflow.looper_workflow import looper_main, open_log, open_run
 from image_processing.transforms import get_transform_help_string
 from utils.json_spec import SettingsManager
 from utils.comfyui_client import ComfyUIClient
-from utils.image_store import FilesystemImageStore, ZipImageStore
-from utils.util import (
-    PROJECT_ROOT,
-    get_default_output_folder,
-    get_log_filename,
-    get_loop_img_filename,
-    parse_params
-)
+from utils.util import LOOP_IMG, get_default_output_folder, parse_params
 
 # constants
-LOG_BASENAME = 'looper_log.log'
-LOOP_IMG = str(PROJECT_ROOT / 'output' / 'looper.png')
 WSGI_THREADS = 8
 
 def get_output_folder(output_folder_arg: str, total_reps: int, current_rep: int) -> str:
@@ -114,37 +105,18 @@ if __name__ == "__main__":
         for rep in range(args.passes):
             output_folder = os.path.abspath(get_output_folder(args.output_folder, args.passes, rep))
 
-            # ensure the output folder exists
-            os.makedirs(output_folder, exist_ok=True)
-
-            # create the image store
-            if args.zip_storage:
-                image_store = ZipImageStore(output_folder)
-            else:
-                image_store = FilesystemImageStore(output_folder)
-
-            # run the diffusion
-            log_filename = get_log_filename(LOG_BASENAME)
-            with open(os.path.join(output_folder, log_filename), 'w', encoding='utf-8') as log_file:
-                workflow_engine = create_workflow(args.workflow_type, client)
-                no_input_image = args.input_img is None
-                if no_input_image:
-                    workflow_engine.create_blank_image_for_model([LOOP_IMG])
-                else:
-                    workflow_engine.resize_images_for_model(args.input_img, [LOOP_IMG])
-                    image_store.import_from_path(LOOP_IMG, get_loop_img_filename(0))
-
+            engine = create_workflow(args.workflow_type, client)
+            state, image_store = open_run(
+                engine, args.json_file, output_folder, args.input_img, animation_params, args.zip_storage)
+            with open_log(output_folder) as log_file:
                 looper_main(
-                    engine=workflow_engine,
+                    engine=engine,
                     loop_img_path=LOOP_IMG,
-                    output_folder=output_folder,
-                    json_file=args.json_file,
                     animation_file=args.animation_filename,
                     animation_type=args.animation_type,
-                    animation_params=animation_params,
                     log_file=log_file,
-                    no_input_image=no_input_image,
+                    state=state,
                     image_store=image_store,
+                    unattended=True,
                 )
-
             image_store.close()

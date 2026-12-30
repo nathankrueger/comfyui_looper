@@ -1,6 +1,6 @@
 # AI-supervised runs: plan
 
-Status: proposal, 2026-12-30. Nothing here is built yet. The numbers were measured on the machine it is meant for: an RTX 4090 (24 GB), 64 GB of RAM, with ComfyUI and sidekick (llama.cpp) both running on Windows.
+Status, 2026-12-30: phase 1 of the build order is done. Everything about judging and correcting is still a proposal. The numbers were measured on the machine it is meant for: an RTX 4090 (24 GB), 64 GB of RAM, with ComfyUI and sidekick (llama.cpp) both running on Windows.
 
 ## Summary
 
@@ -21,6 +21,7 @@ While a run is going, Muse looks at the latest images every N frames and scores 
 | Muse as sidekick normally runs it | 22.3 GiB |
 | Muse trimmed: 8K context, no drafter | 16.9 GiB |
 | SDXL with two LoRAs, peak while drawing | 8.5 to 10.2 GiB |
+| SDXL with five LoRAs, or four and Canny, peak | 10.3 to 10.4 GiB |
 | SD3.5 Large Turbo, peak | 18.7 to 21.7 GiB |
 | Flux schnell fp8, peak | 14.6 to 19.2 GiB |
 
@@ -32,7 +33,16 @@ By these numbers trimmed Muse and SDXL should not fit, but they do. ComfyUI meas
 - A judgement took 5.7 to 7.0 seconds. Muse's drafter would roughly halve that, but it needs another 2 GB.
 - The peak was 23.5 of 24.0 GiB.
 
-That leaves about 0.5 GiB. A game or a video editor would use it up, and Windows would then move part of a model to system RAM, which is slow rather than fatal. I tested only a handful of images this way, with two LoRAs and without Canny, which loads another model. So the supervisor should watch image times and fall back to taking turns if they jump.
+**More LoRAs and Canny fit too.** Half the scenes in `data/` use three to five LoRAs, so I ran the heaviest ones beside trimmed Muse:
+
+| Scene | Seconds per image, alone | Beside Muse | While Muse is judging | Peak |
+|---|---|---|---|---|
+| `star_wars.json`, 5 LoRAs | 4.0 to 6.4 | 4.1 | 6.4 to 8.5 | 23.6 GiB |
+| `petey.json`, 4 LoRAs and Canny | 8.5 to 11.1 | 8.8 to 11.5 | 9.1 to 11.4 | 23.5 GiB |
+
+A judgement took 14 to 22 seconds while images were being drawn, against 6 to 7 with the card to itself. Pausing between images for a check is therefore quicker than judging alongside.
+
+That leaves about 0.5 GiB. A game or a video editor would use it up, and Windows would then move part of a model to system RAM, which is slow rather than fatal. I tested only short stretches this way. So the supervisor should watch image times and fall back to taking turns if they jump.
 
 ### What taking turns costs
 
@@ -141,9 +151,17 @@ Each scene also has a budget: at most as many redrawn images as the scene is lon
 
 ### Nothing is thrown away
 
-Today a rewind deletes images. A supervised rewind moves them to `takes/` in the run folder with their settings. That makes "keep the best take" possible and lets you undo a decision the AI made while you were asleep. Supervised runs should store loose images, because the zip store rewrites the whole file on every rewind (1.3 GB for one of your runs).
+A rewind moves the old images to `takes/` in the run folder with their settings, whoever asked for it. That makes "keep the best take" possible and lets you undo a decision the AI made while you were asleep. Supervised runs should store loose images, because the zip store rewrites the whole file on every rewind (1.3 GB for one of your runs).
 
-Every check, score, change and rewind goes into `events.jsonl` in the run folder and shows up on the timeline of the control page.
+Every change, rewind and problem goes into `events.jsonl` in the run folder. The control page lists them under History, with who did it and why, and marks rewinds on the timeline. Checks and scores will be added to both.
+
+### Watching it work
+
+The supervisor drives the run through the same server as the control page, so you can watch from any browser on the network and step in at any time. Phase 3 adds to the page:
+
+- what the supervisor is doing: watching, judging, correcting (try 2 of 3), standing down, or waiting for you
+- the latest scores and Muse's sentence on what it sees
+- a score line along the timeline, so a slide is visible before it becomes a collapse
 
 ## Control from the command line
 
@@ -164,7 +182,7 @@ looper export run.mp4
 
 Two rules make it safe for an agent:
 
-- `rewind` with changes is **one step**. Today it takes three requests (pause, change, rewind), and an agent that dies halfway leaves the run paused.
+- `rewind` with changes is **one step**, so an agent that dies halfway cannot leave the run paused or half changed.
 - **A person wins.** If you pause or change something, the supervisor stands down until you hand control back.
 
 With this, a stronger model such as Claude can also supervise a run by calling the commands, with Muse or without it.
@@ -173,9 +191,9 @@ With this, a stronger model such as Claude can also supervise a run by calling t
 
 Each phase is useful on its own.
 
-1. **One loop.** Batch mode and the web UI each have their own copy of the main loop, and batch mode ignores saved changes. Merge them. Add `takes/`, `events.jsonl`, the one-step rewind and scene goals.
+1. **One loop.** *Done.* Batch mode and the web UI share one main loop, and batch mode honours saved changes. Added `takes/`, `events.jsonl`, the one-step rewind and scene goals. A change to the rest of a scene no longer spreads into later scenes, which the rule about staying inside the current scene depends on.
 2. **Command line.** The commands above. *Done when an agent can start a run, spot a bad scene, rewind it with a change and export, using only these commands.*
-3. **Watching only.** The GPU handover, the free check and the Muse check, logging what it *would* do. Then a replay test: rewind the 10 known bad spots, compare no change, a new seed, the table above and Muse's own choice, 10 images each. That is 400 images, about 40 minutes of GPU time. *Go on only if corrections clearly beat a plain new seed.*
+3. **Watching only.** The GPU handover, the free check and the Muse check, logging what it *would* do and showing it on the control page. Then a replay test: rewind the 10 known bad spots, compare no change, a new seed, the table above and Muse's own choice, 10 images each. That is 400 images, about 40 minutes of GPU time. *Go on only if corrections clearly beat a plain new seed.*
 4. **Correcting.** The incident steps, limits and budgets, and what to do when the tries run out.
 5. **Unattended.** Best take, notifications, and a suggested N from the event log.
 
