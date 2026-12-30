@@ -31,6 +31,9 @@ Use `relu()` to keep CFG from dropping below a baseline:
 ```
 This oscillates between 8 and 11, never going below 8. Adds variety without destabilizing generation.
 
+### Rule 7: Ramps Need (n - offset)
+`n` counts from the start of the whole run, not the section. A ramp written with plain `n` is only right in the first section. Later it starts far too high: `"0.55 + (0.1/50)*n"` in a section that starts at frame 250 is already 1.05. `denoise_amt` is capped at 1, and at 1 every frame is drawn from scratch and ignores the one before, so the section loses all continuity. Write `"0.55 + (0.1/50)*(n-offset)"`. The workflow list and the run log warn when denoise goes over 1.
+
 ---
 
 ## JSON Structure
@@ -56,7 +59,7 @@ This oscillates between 8 and 11, never going below 8. Adds variety without dest
 | `cfg` | float/expr | Classifier-free guidance. Typical range: 4.0-8.0. |
 | `canny` | object/null | Edge detection: `{low_thresh, high_thresh, strength}`. Set to `null` or `[]` to disable. |
 | `con_deltas` | list | Conditional deltas: `{pos, neg, strength}`. Strength can be an expression. |
-| `loras` | list | LoRA adapters: `{name, strength}`. Strength typically 0.7-1.1. |
+| `loras` | list | LoRA adapters: `{lora_path, lora_strength}`. Strength can be an expression. Strength typically 0.7-1.1. |
 | `transforms` | list | Image transforms applied per iteration. See Transforms section. |
 
 ### Inheritance
@@ -76,13 +79,15 @@ JSON files support `//` line comments, which are stripped during parsing.
 - `(n - offset)` - Local iteration index within current section (0-based)
 
 ### Available Functions
-`sin`, `cos`, `sqrt`, `floor`, `ceil`, `abs`, `relu` (max(0, x)), `get_power_at_freq_range(low_f, high_f)` (FFT audio)
+`sin`, `cos`, `sqrt`, `floor`, `ceil`, `abs`, `relu` (max(0, x)), `tanh`, `min`, `max`, `get_power_at_freq_range(low_f, high_f)` (FFT audio, frequencies in Hz)
+
+Operators include `%`, `//`, comparisons such as `0 < n < 10`, and `a if test else b`.
 
 ### Common Expression Patterns
 
 **Linear ramp:**
 ```
-"0.2 + (0.5/35)*n"       // 0.2 -> 0.7 over 35 total iterations
+"0.4 + (0.3/35)*(n-offset)"  // 0.4 -> 0.7 over a 35-frame section (Rule 7)
 ```
 
 **Sine oscillation:**

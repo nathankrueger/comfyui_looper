@@ -49,6 +49,7 @@ python scripts/generate_transform_examples.py
 - `-z, --zip-storage` — Store output images in a ZIP file instead of loose PNGs
 - `-I, --interactive` — Launch Flask web UI
 - `-P, --port` — Web UI port (default: 5000)
+- `--host` — Address the web UI listens on (default: `0.0.0.0`). The UI has no login
 
 ## Architecture
 
@@ -66,26 +67,28 @@ Generates ComfyUI node graph JSON on-the-fly based on `LoopSettings`. Each model
 ### Interactive Web UI (`comfyui_looper/interactive/`)
 Flask-based web interface for live loop control:
 
-- **`flask_app.py`** — REST API: workflow management (list/clone/edit/delete from `data/` and `data/user/`), image management (upload/list/serve from `data/img/`), loop control (pause/resume/restart from specific frame), frame-by-frame overrides, export (GIF/MP4), and settings introspection. Serves `picker.html` (workflow selection) or `index.html` (active loop control).
+- **`flask_app.py`** — REST API: workflow management (list/clone/edit/delete from `data/` and `data/user/`), image management (upload/list/serve from `data/img/`), loop control (pause/resume/restart from specific frame), frame-by-frame overrides, export (GIF/MP4), and settings introspection. Serves `picker.html` (workflow selection) or `index.html` (active loop control). `/api/image/<n>?width=N` returns a small JPEG. `/api/workflows` includes each file's scenes, warnings and load error.
 - **`app_state.py`** — Thread-safe session orchestration: manages loop lifecycle, tracks current JSON file and output folder, creates image store instances.
 - **`loop_state.py`** — Thread-safe shared state between GPU loop thread and Flask: `LoopStatus` (running/paused/stopped), pause/resume synchronization, restart requests (jump to any frame), frame override accumulation, iteration timing/ETA, export status tracking, elaborated settings cache.
-- **`interactive_loop.py`** — Modified loop runner that respects pause/resume events, handles restart requests (deletes images and regenerates from specified frame), applies one-shot frame overrides from the web UI, and tracks iteration timing.
+- **`interactive_loop.py`** — Loop runner for the web UI. Every command (stop, rewind, pause) is handled at the top of one loop. An override that arrives while a frame is in flight causes that frame to be redone. Lost connections are retried with a growing delay. Any other error is shown as a warning and pauses the run, so the user can fix the cause and resume.
+- **`static/`** — Plain HTML, CSS and JavaScript with no build step. `app.css` (colors, controls) and `common.js` (`el()`, `api()`, `post()`) are shared. `index.html` + `loop.css` + `loop.js` are the control page, `picker.html` + `picker.css` + `picker.js` the workflow list. The accent color follows `--hue`, which `loop.js` samples from the frame on screen. Build elements with `el()`, which never treats text as HTML.
 
 **Pause / Override / Restart semantics:**
 - **Pause**: The in-flight GPU iteration finishes (can't cancel remote work) but its result is discarded — not saved to disk, `latest_image_index` and `iter` don't advance.
 - **Resume** (no restart): Re-runs the discarded iteration with current (possibly overridden) settings. Never removes frames; always continues from where things left off regardless of viewed frame.
-- **Overrides**: Only allowed while paused (backend returns 409 otherwise). Modify pre-elaborated settings but don't trigger regeneration on their own.
-- **Restart from frame N**: Deletes images from N onward, regenerates frame N with a new seed (unless seed was explicitly overridden), then auto-resumes.
+- **Overrides**: Refused while running (409). Values are checked by `parse_overrides()` before anything changes, then saved into the run folder's workflow JSON without losing its comments. Modify pre-elaborated settings but don't trigger regeneration on their own.
+- **Restart from frame N**: Deletes images from N onward, regenerates frame N with a new seed (unless seed was explicitly overridden), then auto-resumes. N may be at most one past the latest image. Also works after the run has finished.
+- **Seeds**: No two frames of a run share a seed unless the user set it. Repeating a seed burns its noise pattern into the picture.
 
 ### Settings System (`comfyui_looper/utils/json_spec.py`)
 `LoopSettings` is a dataclass representing per-iteration config (prompts, seeds, denoise params, transforms, loras, canny, clip, etc.). Unset fields use sentinel values (`EMPTY_OBJECT`, `EMPTY_LIST`, `EMPTY_DICT`) that trigger inheritance from the previous `LoopSettings`.
 
-`SettingsManager` handles JSON parsing (with `//` comment stripping), backward lookup for inherited settings, and expression evaluation. It pre-evaluates all iterations during `validate()` to catch errors early.
+`SettingsManager` handles JSON parsing (with `//` comment stripping), backward lookup for inherited settings, and expression evaluation. It pre-evaluates all iterations during `validate()` to catch errors early. `get_warnings()` reports settings that are legal but probably mistakes, such as denoise over 1.
 
 Workflow JSON files live in `data/` (built-in) and `data/user/` (user-created via web UI).
 
 ### Expression Evaluation (`comfyui_looper/utils/simple_expr_eval.py`)
-`SimpleExprEval` safely evaluates math expressions in string-typed settings. Automatic variables: `n` (iteration), `offset` (section start), `total_n` (total iterations). Supports `sin`, `cos`, `sqrt`, `floor`, `ceil`, etc. Custom functions like `get_power_at_freq_range(low_f, high_f)` enable FFT-driven effects.
+`SimpleExprEval` safely evaluates math expressions in string-typed settings. Automatic variables: `n` (iteration), `offset` (section start), `total_n` (total iterations). `n` counts from the start of the run, so ramps within a section need `(n-offset)`. Supports `sin`, `cos`, `sqrt`, `floor`, `ceil`, `%`, `//`, chained comparisons, etc. Custom functions like `get_power_at_freq_range(low_f, high_f)` enable FFT-driven effects.
 
 Expressions work in: `denoise_amt`, `denoise_steps`, `cfg`, `con_deltas` strength, `loras` strength, `canny` fields, and transform parameters.
 
@@ -98,13 +101,13 @@ Expressions work in: `denoise_amt`, `denoise_steps`, `cfg`, `con_deltas` strengt
 - `ZipImageStore` — Thread-safe storage in a single `images.zip` file
 
 ### Audio/FFT (`comfyui_looper/utils/fft.py`)
-`WaveFile` handles MP3→WAV conversion and Welch power spectral density analysis. Used via `get_power_at_freq_range()` in expressions to modulate parameters by audio frequency content.
+`WaveFile` handles MP3→WAV conversion and Welch power spectral density analysis. Used via `get_power_at_freq_range(low, high)`, in Hz, to modulate parameters by audio frequency content.
 
 ### Animation (`comfyui_looper/image_processing/animator.py`)
 `make_animation()` creates GIF or MP4 from output image sequences. Supports frame delay, max dimension scaling, video bitrate, audio sync, and bounce (ping-pong) effects. Also has a standalone CLI entry point.
 
 ### ComfyUI Client (`comfyui_looper/utils/comfyui_client.py`)
-HTTP/WebSocket client for communicating with remote ComfyUI server: image upload/download, workflow execution with async completion waiting, output image extraction from history.
+HTTP/WebSocket client for communicating with remote ComfyUI server: image upload/download, workflow execution with async completion waiting, output image extraction from history. Rejections are turned into readable messages. Each client reuses one upload file on the server.
 
 ## Key Patterns
 
@@ -114,3 +117,7 @@ HTTP/WebSocket client for communicating with remote ComfyUI server: image upload
 - **ComfyUI dependency**: The project communicates with ComfyUI via HTTP API (`ComfyUIClient`). Tests that don't need ComfyUI can run without it.
 - **Transform discovery**: Transform subclasses are auto-discovered via `all_subclasses(Transform)`, so adding a new transform just requires subclassing `Transform` with a `NAME` class attribute.
 - **Thread-safe interactive loop**: The interactive mode runs the diffusion loop in a background thread, with `LoopState` providing lock-protected shared state for the Flask API to read/write.
+
+## Planned
+
+`docs/ai-supervision.md` is the plan for running headless under an AI supervisor: the GPU handover between the image model and Muse (with measurements), the judging and correction rules, and the command line.
