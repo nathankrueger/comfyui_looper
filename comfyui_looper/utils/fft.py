@@ -11,20 +11,26 @@ import numpy as np
 from numpy.typing import NDArray
 from pydub import AudioSegment
 
+# Samples per FFT window. At 44.1 kHz this resolves about 11 Hz, enough to isolate bass.
+FFT_WINDOW = 4096
+
 @dataclass
 class WaveFile:
     samples: NDArray
     sample_rate: int
 
     def __post_init__(self):
-        self.nperseg = None #(self.sample_rate // 2) // 10,
-        _, powvals = signal.welch(
-            x=self.samples,
+        _, powvals = self._spectrum(self.samples)
+        self.max_pow_val = np.max(powvals)
+
+    def _spectrum(self, samples: NDArray) -> tuple[NDArray, NDArray]:
+        """Returns (frequencies in Hz, power at each)"""
+        return signal.welch(
+            x=samples,
             fs=self.sample_rate,
-            nperseg=self.nperseg,
+            nperseg=min(FFT_WINDOW, len(samples)),
             return_onesided=True
         )
-        self.max_pow_val = np.max(powvals)
 
     def get_samples(self, start_percentage: float, end_percentage: float) -> NDArray:
         assert end_percentage > start_percentage
@@ -63,13 +69,14 @@ class WaveFile:
 
                 # convert bytes to integers (adjust dtype based on sample width)
                 if sample_width == 1:
-                    dtype = np.int8
+                    dtype = np.uint8    # 8-bit WAV is unsigned
                 elif sample_width == 2:
                     dtype = np.int16
                 else:
                     raise ValueError("Unsupported sample width")
 
-                samples = np.frombuffer(frames, dtype=dtype)
+                # floats, so that adding two loud channels below cannot overflow
+                samples = np.frombuffer(frames, dtype=dtype).astype(np.float32)
 
                 # if stereo, split into left and right channels, then average them
                 if num_channels == 2:
@@ -94,13 +101,11 @@ class WaveFile:
         return wf
 
     def get_power_in_freq_ranges(self, start_percentage: float, end_percentage: float, freq_ranges: list[tuple[int, int]]) -> tuple[float, ...]:
-        samples_trimmed = self.get_samples(start_percentage, end_percentage)
-        _, powvals = signal.welch(
-            x=samples_trimmed,
-            fs=self.sample_rate,
-            nperseg=self.nperseg,
-            return_onesided=True
-        )
+        """
+        Power within each (low, high) range, in Hz, over a slice of the audio
+        """
+
+        freqs, powvals = self._spectrum(self.get_samples(start_percentage, end_percentage))
 
         result: list[float] = []
         for freq_range in freq_ranges:
@@ -109,15 +114,14 @@ class WaveFile:
             assert high_f >= low_f
             assert low_f >= 0
 
-            result.append(float(integrate.trapezoid(powvals[low_f:high_f])))
+            in_range = (freqs >= low_f) & (freqs <= high_f)
+            result.append(float(integrate.trapezoid(powvals[in_range])))
 
         # normalize to max value of ~100.0
         # TODO: don't keep recalculating the overall max, figure out a better solution as
         # the 'welch' algorithm on all samples has different max value vs. the trimmed samples, so this doesn't
         # accurately normalize to 100.0
-        result = (result / self.max_pow_val) * 100.0
-
-        return tuple(result)
+        return tuple(float(power / self.max_pow_val * 100.0) for power in result)
 
 if __name__ == '__main__':
     wf: WaveFile = WaveFile.get_wavefile("emotinium_ii.mp3")

@@ -1,7 +1,15 @@
 import os
 import math
 from datetime import datetime
+from pathlib import Path
 from PIL import Image, ImageOps
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+def get_default_output_folder(json_file: str) -> str:
+    """Name an output folder after the workflow and the current time."""
+    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+    return str(PROJECT_ROOT / 'output' / f'{Path(json_file).stem}_{timestamp}')
 
 def get_loop_img_filename(idx: int) -> str:
     return f"loop_img_{idx:06}.png"
@@ -54,8 +62,8 @@ def parse_params(params_list: list[str]) -> dict[str, str]:
     params = {}
     if params_list is not None:
         for param in params_list:
-            param_key = param.split(':')[0]
-            param_val = param.split(':')[1] if ':' in param else None
-            params[param_key] = param_val
+            # split on the first colon only: values may contain more (e.g. C:\music.mp3)
+            param_key, sep, param_val = param.partition(':')
+            params[param_key] = param_val if sep else None
 
     return params

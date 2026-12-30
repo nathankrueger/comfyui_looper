@@ -3,30 +3,34 @@ import shutil
 import time
 import logging
 from typing import IO
-from dataclasses import fields
-from PIL.PngImagePlugin import PngInfo
 
 from image_processing.animator import make_animation
-from utils.json_spec import SettingsManager, default_seed, LoopSettings
+from utils.json_spec import SettingsManager, default_seed
 from image_processing.transforms import load_image_with_transforms, AutomaticTransformParams
+from utils.comfyui_client import is_connection_error
 from utils.image_store import ImageStore
 from utils.util import get_loop_img_filename
-from workflow.looper_workflow import WorkflowEngine
+from workflow.looper_workflow import WorkflowEngine, save_frame
 from interactive.loop_state import LoopState, LoopStatus
 
 logger = logging.getLogger(__name__)
 
 RECONNECT_BACKOFF_SECS = 10
 RECONNECT_MAX_BACKOFF_SECS = 60
+COMMAND_POLL_SECS = 0.25
 
 
-def _apply_engine_defaults(engine: WorkflowEngine, loopsettings: LoopSettings):
-    for setting in fields(loopsettings):
-        setting_name = setting.name
-        setting_val = getattr(loopsettings, setting_name)
-        if setting_val is None or (isinstance(setting_val, list) and len(setting_val) == 0):
-            if (default := engine.get_default_for_setting(setting_name)) is not None:
-                setattr(loopsettings, setting_name, default)
+def _choose_seed(state: LoopState, iter: int, seed: int, used_seeds: dict[int, int], force_new: bool) -> int:
+    """
+    Pick the seed for a frame. A seed set in the workflow applies to one frame only; every
+    other frame gets a fresh one, because feeding an image back through the same noise again
+    and again burns that noise into it. A seed the user set on this exact frame always wins.
+    """
+    if state.is_field_overridden(iter, 'seed'):
+        return seed
+    if force_new or seed in used_seeds.values():
+        return default_seed()
+    return seed
 
 
 def _run_iteration(
@@ -35,32 +39,25 @@ def _run_iteration(
     iter: int,
     total_iter: int,
     loop_img_path: str,
-    output_folder: str,
     log_file: IO[str],
     state: LoopState,
     image_store: ImageStore,
-    prev_seed: int | None,
+    used_seeds: dict[int, int],
     force_new_seed: bool = False,
     no_input_image: bool = False,
     always_save: bool = False,
-) -> tuple[int, bool]:
-    """Run a single iteration. Returns (seed_used, was_saved)."""
+) -> bool:
+    """Compute one frame. Returns False if it was discarded because of a pause."""
+    # Read this before the settings: any later pause may come with changes to them.
+    pause_count = state.get_pause_count()
     loopsettings = state.get_pre_elaborated(iter)
 
     # First iteration with no input image: force full denoise (txt2img)
     if iter == 0 and no_input_image:
         loopsettings.denoise_amt = 1.0
 
-    transforms = loopsettings.transforms
-    seed = loopsettings.seed
-
-    if not state.is_field_overridden(iter, 'seed'):
-        if force_new_seed or seed == prev_seed:
-            seed = default_seed()
-            loopsettings.seed = seed
-    sm.update_seed(iter, seed)
-
-    _apply_engine_defaults(engine, loopsettings)
+    loopsettings.seed = _choose_seed(state, iter, loopsettings.seed, used_seeds, force_new_seed)
+    engine.apply_defaults(loopsettings)
 
     auto_params = AutomaticTransformParams(
         n=iter, offset=loopsettings.offset,
@@ -68,73 +65,45 @@ def _run_iteration(
     )
     image, loopsettings.transforms = load_image_with_transforms(
         image_path=loop_img_path,
-        transforms=transforms,
+        transforms=loopsettings.transforms,
         auto_params=auto_params
     )
 
     result_image = engine.compute_iteration(image, loopsettings)
 
-    # If paused during computation, discard the result (don't save)
-    if not always_save and state.get_status() == LoopStatus.PAUSED:
-        return seed, False
+    # Discard the result if the loop was paused at any point during the computation, even
+    # if it has been resumed since: the settings may have changed in between.
+    paused = state.get_status() == LoopStatus.PAUSED or state.get_pause_count() != pause_count
+    if paused and not always_save:
+        return False
 
-    loopsettings_json = loopsettings.to_json(indent=4)
-    image_index = iter + 1
-    pnginfo = PngInfo()
-    pnginfo.add_text(key='looper_settings', value=loopsettings_json, zip=False)
-
-    # save the working loop image to disk
-    os.makedirs(os.path.dirname(loop_img_path) or '.', exist_ok=True)
-    result_image.save(loop_img_path, pnginfo=pnginfo, compress_level=0)
-
-    # save the numbered archive image via the store
-    output_image_filename = get_loop_img_filename(image_index)
-    image_store.write_image(output_image_filename, result_image, png_info=pnginfo)
-
-    state.set_latest_image_index(image_index)
-    state.store_settings(iter, loopsettings_json)
-
-    log_file.write(f"{output_image_filename}:\n{loopsettings_json}\n\n")
-    log_file.flush()
-
-    return seed, True
+    settings_json = save_frame(result_image, loopsettings, iter + 1, loop_img_path, image_store, log_file)
+    used_seeds[iter] = loopsettings.seed
+    sm.update_seed(iter, loopsettings.seed)
+    state.set_latest_image_index(iter + 1)
+    state.store_settings(iter, settings_json)
+    return True
 
 
-def _handle_restart(
+def _rewind(
     restart_from: int,
     engine: WorkflowEngine,
-    sm: SettingsManager,
     total_iter: int,
     loop_img_path: str,
-    output_folder: str,
     log_file: IO[str],
     state: LoopState,
     image_store: ImageStore,
+    used_seeds: dict[int, int],
     no_input_image: bool = False,
-) -> tuple[int, int]:
+) -> int:
     """
-    Restart from a viewed image index (1-based file index).
-
-    1. Delete image files from restart_from onward
-    2. Copy image (restart_from - 1) to looper.png
-    3. Regenerate iteration (restart_from - 1) with a new seed
-    4. Return (next_iter, prev_seed)
+    Rewind so that image `restart_from` (1-based) is the next to be generated: delete it and
+    every later image, and make the image before it the working image. Returns the iteration
+    to run next.
     """
     redo_iter = restart_from - 1
-    state.clear_timestamps_from(redo_iter)
 
-    # Delete images from restart_from onward
-    filenames_to_delete = [get_loop_img_filename(idx) for idx in range(restart_from, total_iter + 1)]
-    image_store.delete_images(filenames_to_delete)
-
-    # Clear cached settings from redo_iter onward
-    state.clear_settings_from(redo_iter)
-
-    # Update latest_image_index BEFORE regeneration so the UI knows the valid range
-    state.set_latest_image_index(restart_from - 1)
-    state.set_current_iteration(redo_iter)
-
-    # Copy the previous image as the new input
+    # Put the starting image in place before deleting anything.
     prev_filename = get_loop_img_filename(restart_from - 1)
     if image_store.has_image(prev_filename):
         image_store.copy_image_to_path(prev_filename, loop_img_path)
@@ -144,26 +113,26 @@ def _handle_restart(
     else:
         raise FileNotFoundError(f"Cannot restart: {prev_filename} not found in image store")
 
-    # Regenerate with a new seed (always_save=True so restart can't be interrupted by pause)
-    log_file.write(f"[RESTART from image {restart_from}]\n")
-    new_seed, _ = _run_iteration(
-        engine=engine,
-        sm=sm,
-        iter=redo_iter,
-        total_iter=total_iter,
-        loop_img_path=loop_img_path,
-        output_folder=output_folder,
-        log_file=log_file,
-        state=state,
-        image_store=image_store,
-        prev_seed=None,
-        force_new_seed=True,
-        no_input_image=no_input_image,
-        always_save=True,
-    )
+    image_store.delete_images([get_loop_img_filename(idx) for idx in range(restart_from, total_iter + 1)])
+    state.clear_timestamps_from(redo_iter)
+    state.clear_settings_from(redo_iter)
+    for iter in [i for i in used_seeds if i >= redo_iter]:
+        del used_seeds[iter]
 
-    # Next iteration to run
-    return (redo_iter + 1, new_seed)
+    # Update these before regenerating so the UI knows the valid range
+    state.set_latest_image_index(restart_from - 1)
+    state.set_current_iteration(redo_iter)
+
+    log_file.write(f"[RESTART from image {restart_from}]\n")
+    log_file.flush()
+    return redo_iter
+
+
+def _wait_unless_commanded(state: LoopState, seconds: float):
+    """Sleep, but return early if a stop, restart or pause comes in."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline and not state.has_pending_command():
+        time.sleep(COMMAND_POLL_SECS)
 
 
 def interactive_looper_main(
@@ -182,135 +151,124 @@ def interactive_looper_main(
 ):
     sm = SettingsManager(json_file, animation_params)
     sm.validate()
+    for warning in sm.get_warnings():
+        print(f'Warning: {warning}')
     state.set_settings_manager(sm)
     state.init_pre_elaborated(sm, json_file, animation_params)
 
     try:
         engine.setup()
-        prev_seed = None
         total_iter = sm.get_total_iterations()
         iter = start_iter
+        used_seeds: dict[int, int] = {}
+        rerolling = False       # the next frame is the first one after a restart
+        animated = False        # the finished animation has been written
+        backoff = RECONNECT_BACKOFF_SECS
 
-        while True:
-            # Run iterations until complete
-            while iter < total_iter:
-                # Check for stop (reset/picker return)
-                if state.is_stop_requested():
-                    state.set_status(LoopStatus.STOPPED)
-                    return
-
-                # Check for restart request before anything else so
-                # restarts are processed immediately — including after
-                # being woken from pause (request_restart unblocks the
-                # pause event)
-                restart_from = state.get_and_clear_restart_request()
-                if restart_from is not None:
-                    iter, prev_seed = _handle_restart(
+        # Commands are handled in one place, here at the top, so a stop, restart or pause
+        # works the same whether the loop is running, retrying, paused or finished.
+        while not state.is_stop_requested():
+            restart_from = state.get_and_clear_restart_request()
+            if restart_from is not None:
+                try:
+                    iter = _rewind(
                         restart_from=restart_from,
                         engine=engine,
-                        sm=sm,
                         total_iter=total_iter,
                         loop_img_path=loop_img_path,
-                        output_folder=output_folder,
                         log_file=log_file,
                         state=state,
                         image_store=image_store,
+                        used_seeds=used_seeds,
                         no_input_image=no_input_image,
                     )
+                except FileNotFoundError as e:
+                    # Nothing has been deleted yet, so the run can carry on from where it was
+                    state.set_warning(str(e))
+                    state.pause()
                     continue
-
-                # Block while paused. Also wakes on restart request
-                # (which sets the event); we just continue back to the
-                # top where the restart check will pick it up.
-                if state.get_status() == LoopStatus.PAUSED:
-                    state.wait_if_paused()
-                    continue
-
-                # Normal iteration
-                state.set_current_iteration(iter)
-                state.set_status(LoopStatus.RUNNING)
-                state.mark_iteration_start()
-
-                # Retry indefinitely on connection errors (e.g. laptop sleep).
-                # Keeps trying until ComfyUI comes back or the user stops.
+                rerolling, animated = True, False
                 backoff = RECONNECT_BACKOFF_SECS
-                while True:
-                    try:
-                        prev_seed, saved = _run_iteration(
-                            engine=engine,
-                            sm=sm,
-                            iter=iter,
-                            total_iter=total_iter,
-                            loop_img_path=loop_img_path,
-                            output_folder=output_folder,
-                            log_file=log_file,
-                            state=state,
-                            image_store=image_store,
-                            prev_seed=prev_seed,
-                            no_input_image=no_input_image,
-                        )
-                        state.set_warning(None)
-                        break  # Success
-                    except Exception as e:
-                        msg = f"Connection lost, retrying in {backoff}s..."
-                        logger.warning("Iteration %d: %s — %s", iter, msg, e)
-                        log_file.write(f"[WARNING] {msg} {e}\n")
-                        log_file.flush()
-                        state.set_warning(msg)
-                        # Wait with stop-request checking
-                        for _ in range(backoff):
-                            if state.is_stop_requested():
-                                state.set_status(LoopStatus.STOPPED)
-                                return
-                            time.sleep(1)
-                        backoff = min(backoff * 2, RECONNECT_MAX_BACKOFF_SECS)
 
-                if not saved:
-                    # Iteration was discarded due to pause — don't advance.
-                    # Loop will re-check at top, block on pause, and re-run
-                    # this iteration on resume (or handle a restart request).
-                    continue
+            if iter >= total_iter:
+                state.set_status(LoopStatus.COMPLETED)
+                if animation_file is not None and not animated:
+                    _write_animation(image_store, output_folder, animation_file, animation_type, animation_params)
+                animated = True
+                time.sleep(COMMAND_POLL_SECS)
+                continue
+
+            if not state.mark_running():
+                state.wait_if_paused()
+                continue
+
+            state.set_current_iteration(iter)
+            state.mark_iteration_start()
+            try:
+                saved = _run_iteration(
+                    engine=engine,
+                    sm=sm,
+                    iter=iter,
+                    total_iter=total_iter,
+                    loop_img_path=loop_img_path,
+                    log_file=log_file,
+                    state=state,
+                    image_store=image_store,
+                    used_seeds=used_seeds,
+                    force_new_seed=rerolling,
+                    no_input_image=no_input_image,
+                    # Pausing right after a reroll still shows the rerolled frame
+                    always_save=rerolling,
+                )
+            except Exception as e:
+                if is_connection_error(e):
+                    # ComfyUI is unreachable (e.g. laptop sleep). Keep trying until it is back.
+                    msg = f"Connection lost, retrying in {backoff}s..."
+                    logger.warning("Iteration %d: %s — %s", iter, msg, e)
+                    state.set_warning(msg)
+                    log_file.write(f"[WARNING] {msg} {e}\n")
+                    log_file.flush()
+                    _wait_unless_commanded(state, backoff)
+                    backoff = min(backoff * 2, RECONNECT_MAX_BACKOFF_SECS)
+                else:
+                    # Trying again would fail the same way. Pause so the settings can be fixed.
+                    msg = f"Image {iter + 1} failed: {e or type(e).__name__}"
+                    logger.exception(msg)
+                    state.set_warning(msg)
+                    log_file.write(f"[ERROR] {msg}\n")
+                    log_file.flush()
+                    state.pause()
+                continue
+
+            state.set_warning(None)
+            backoff = RECONNECT_BACKOFF_SECS
+            if saved:
                 state.mark_iteration_complete()
+                rerolling = False
                 iter += 1
 
-            # All iterations complete
-            state.set_status(LoopStatus.COMPLETED)
-            if animation_file is not None:
-                anim_folder, needs_cleanup = image_store.get_paths_for_animation()
-                try:
-                    make_animation(
-                        type=animation_type,
-                        input_folder=anim_folder,
-                        output_animation=os.path.join(output_folder, animation_file),
-                        params=animation_params
-                    )
-                finally:
-                    if needs_cleanup:
-                        shutil.rmtree(anim_folder, ignore_errors=True)
-
-            # Wait for restart requests after completion
-            while not state.is_stop_requested():
-                restart_from = state.get_and_clear_restart_request()
-                if restart_from is not None:
-                    iter, prev_seed = _handle_restart(
-                        restart_from=restart_from,
-                        engine=engine,
-                        sm=sm,
-                        total_iter=total_iter,
-                        loop_img_path=loop_img_path,
-                        output_folder=output_folder,
-                        log_file=log_file,
-                        state=state,
-                        image_store=image_store,
-                        no_input_image=no_input_image,
-                    )
-                    break  # Back to the main iteration loop
-                time.sleep(0.5)
-            else:
-                # Stop was requested during the wait
-                state.set_status(LoopStatus.STOPPED)
-                return
+        state.set_status(LoopStatus.STOPPED)
 
     except Exception as e:
         state.set_error(str(e))
         raise
+
+
+def _write_animation(
+    image_store: ImageStore,
+    output_folder: str,
+    animation_file: str,
+    animation_type: str,
+    animation_params: dict[str, str],
+):
+    anim_folder, needs_cleanup = image_store.get_paths_for_animation()
+    try:
+        make_animation(
+            type=animation_type,
+            input_folder=anim_folder,
+            output_animation=os.path.join(output_folder, animation_file),
+            params=animation_params
+        )
+    finally:
+        if needs_cleanup:
+            shutil.rmtree(anim_folder, ignore_errors=True)

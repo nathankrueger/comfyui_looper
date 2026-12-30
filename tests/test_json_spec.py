@@ -1,3 +1,4 @@
+import json
 import tempfile
 import warnings
 import pytest
@@ -276,3 +277,36 @@ class TestOverrideSerdesRoundtrip:
             value = deserialize_override_value('canny', serialized)
         assert isinstance(value, Canny)
         assert value == original
+
+
+@pytest.mark.filterwarnings("ignore")
+def test_lora_and_canny_expressions_follow_the_iteration(tmp_path):
+    path = tmp_path / 'w.json'
+    path.write_text(json.dumps({'version': 1, 'all_settings': [{
+        'loop_iterations': 5,
+        'loras': [{'lora_path': 'a', 'lora_strength': '0.1*n'}],
+        'canny': {'low_thresh': 0.1, 'high_thresh': '0.2 + 0.1*n', 'strength': '0.1*n'},
+    }]}))
+    sm = SettingsManager(str(path), {})
+    sm.validate()
+    for i in (0, 3, 1):
+        ls = sm.get_elaborated_loopsettings_for_iter(i)
+        assert ls.loras[0].lora_strength == pytest.approx(0.1 * i)
+        assert ls.canny == Canny(0.1, 0.2 + 0.1 * i, 0.1 * i)
+
+
+@pytest.mark.parametrize('second_scene, expected', [
+    (0.6, None),
+    ('0.5 + 0.02*(n-offset)', None),
+    ('0.5 + 0.05*n', 'all 10 images are drawn from scratch and ignore the image before. In expressions, n counts'),
+    ('0.6 + 0.1*(n-offset)', '6 of 10 images are drawn from scratch and ignore the image before.'),
+])
+def test_denoise_over_one_gives_a_warning(tmp_path, second_scene, expected):
+    scenes = [{'loop_iterations': 10, 'seed': 1, 'denoise_amt': 0.5}, {'loop_iterations': 10, 'denoise_amt': second_scene}]
+    path = tmp_path / 'w.json'
+    path.write_text(json.dumps({'all_settings': scenes, 'version': 1}))
+    warnings_found = SettingsManager(str(path), {}).get_warnings()
+    if expected is None:
+        assert warnings_found == []
+    else:
+        assert len(warnings_found) == 1 and warnings_found[0].startswith('Scene 2') and expected in warnings_found[0]

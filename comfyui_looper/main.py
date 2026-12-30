@@ -3,8 +3,6 @@ import sys
 import signal
 import logging
 import argparse
-from datetime import datetime
-from pathlib import Path
 
 logging.basicConfig(
     level=logging.INFO,
@@ -19,22 +17,17 @@ from utils.json_spec import SettingsManager
 from utils.comfyui_client import ComfyUIClient
 from utils.image_store import FilesystemImageStore, ZipImageStore
 from utils.util import (
+    PROJECT_ROOT,
+    get_default_output_folder,
     get_log_filename,
     get_loop_img_filename,
     parse_params
 )
 
 # constants
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-LOG_BASENAME='looper_log.log'
-LOOP_IMG=str(PROJECT_ROOT / 'output' / 'looper.png')
-WSGI_THREADS=8
-
-def get_default_output_folder(json_file: str) -> str:
-    """Generate a default output folder name from the workflow JSON filename and a timestamp."""
-    workflow_name = Path(json_file).stem
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    return str(PROJECT_ROOT / 'output' / f'{workflow_name}_{timestamp}')
+LOG_BASENAME = 'looper_log.log'
+LOOP_IMG = str(PROJECT_ROOT / 'output' / 'looper.png')
+WSGI_THREADS = 8
 
 def get_output_folder(output_folder_arg: str, total_reps: int, current_rep: int) -> str:
     if total_reps > 1:
@@ -45,7 +38,7 @@ def get_output_folder(output_folder_arg: str, total_reps: int, current_rep: int)
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description='Loop hallucinate', formatter_class=argparse.RawDescriptionHelpFormatter, epilog=get_transform_help_string())
     parser.add_argument('-i', '--input_img', type=str, required=False, default=None)
-    parser.add_argument('-o', '--output_folder', type=str, required=False, default=None, help='Output folder (default: data/<workflow_name>_<timestamp>)')
+    parser.add_argument('-o', '--output_folder', type=str, required=False, default=None, help='Output folder (default: output/<workflow_name>_<timestamp>)')
     parser.add_argument('-j', '--json_file', type=str, required=False, default=None)
     parser.add_argument('-w', '--workflow_type', default='sdxl', choices=list(get_all_workflows()))
     parser.add_argument('-p', '--passes', type=int, default=1)
@@ -55,6 +48,7 @@ if __name__ == "__main__":
     parser.add_argument('-x', '--animation_param', action='append', dest='animation_params')
     parser.add_argument('-I', '--interactive', action='store_true', default=False, help='Launch interactive web control interface')
     parser.add_argument('-P', '--port', type=int, default=5000, help='Port for interactive web UI (default: 5000)')
+    parser.add_argument('--host', type=str, default='0.0.0.0', help='Address the web UI listens on. The UI has no login, so use 127.0.0.1 to keep other machines out (default: 0.0.0.0)')
     parser.add_argument('-c', '--comfyui-url', type=str, default='http://localhost:8188', help='URL of the ComfyUI server (default: http://localhost:8188)')
     parser.add_argument('-z', '--zip-storage', action='store_true', default=False, help='Store output images in a zip file instead of loose PNGs')
     args = parser.parse_args()
@@ -96,15 +90,12 @@ if __name__ == "__main__":
             output_folder = args.output_folder or get_default_output_folder(args.json_file)
             app_state.start_loop(args.json_file, output_folder)
 
-        if args.json_file:
-            print(f"Interactive mode: open http://0.0.0.0:{args.port} in your browser")
-        else:
-            print(f"Interactive mode (picker): open http://0.0.0.0:{args.port} in your browser")
+        print(f"Interactive mode: open http://localhost:{args.port} in your browser")
 
         app = create_app(app_state)
 
         from waitress import create_server
-        server = create_server(app, host='0.0.0.0', port=args.port, threads=WSGI_THREADS)
+        server = create_server(app, host=args.host, port=args.port, threads=WSGI_THREADS)
 
         def shutdown_handler(signum, frame):
             print("\nShutting down...")

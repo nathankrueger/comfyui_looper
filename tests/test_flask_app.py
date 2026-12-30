@@ -1,14 +1,15 @@
+import io
 import json
 import os
+import time
 import pytest
-from unittest.mock import MagicMock
 from PIL import Image
 
 from interactive.loop_state import LoopState, LoopStatus
 from interactive.app_state import AppState
 from interactive.flask_app import create_app
-from utils.image_store import FilesystemImageStore
-from utils.json_spec import LoopSettings
+from utils.image_store import FilesystemImageStore, ZipImageStore
+from utils.json_spec import SettingsManager
 
 
 class _TestAppState:
@@ -164,6 +165,7 @@ class TestPauseResumeEndpoints:
 class TestRestartEndpoint:
     def test_restart_valid(self, app_and_state):
         app, state, _ = app_and_state
+        state.set_latest_image_index(5)
         with app.test_client() as client:
             resp = client.post('/api/restart',
                 data=json.dumps({'from_image_index': 5}),
@@ -190,6 +192,7 @@ class TestRestartEndpoint:
 
     def test_restart_from_paused_resumes_loop(self, app_and_state):
         app, state, _ = app_and_state
+        state.set_latest_image_index(5)
         state.pause()
         with app.test_client() as client:
             client.post('/api/restart',
@@ -201,49 +204,17 @@ class TestRestartEndpoint:
             assert state.get_and_clear_restart_request() == 3
 
 
-def _make_mock_sm(total_iterations=10):
-    """Create a mock SettingsManager for override tests."""
-    sm = MagicMock()
-    sm.get_total_iterations.return_value = total_iterations
-    sm.workflow.frame_overrides = None
-    sm.workflow.formula_overrides = None
-    section_ls = LoopSettings(loop_iterations=total_iterations)
-    section_ls.offset = 0
-    sm.workflow.all_settings = [section_ls]
-
-    def make_ls(i):
-        ls = LoopSettings(loop_iterations=1)
-        ls.offset = 0
-        ls.prompt = f"prompt_{i}"
-        ls.neg_prompt = "neg"
-        ls.denoise_amt = 0.5
-        ls.denoise_steps = 20
-        ls.cfg = 7.0
-        ls.seed = 100 + i
-        ls.transforms = []
-        ls.loras = []
-        ls.canny = None
-        ls.con_deltas = []
-        ls.clip = []
-        ls.checkpoint = "test.safetensors"
-        return ls
-
-    sm.get_elaborated_loopsettings_for_iter.side_effect = make_ls
-    sm.get_loopsettings_for_iter.return_value = (0, section_ls)
-    return sm
-
-
 @pytest.fixture
 def app_with_overrides(tmp_path):
     """Fixture that provides an app with pre-elaborated state for override tests."""
     # Create a real JSON file so persist_overrides() can read it
     json_path = str(tmp_path / 'workflow.json')
     with open(json_path, 'w') as f:
-        json.dump({"all_settings": [{"loop_iterations": 10}], "version": 1}, f, indent=4)
+        json.dump({"all_settings": [{"loop_iterations": 10, "denoise_amt": 0.5}], "version": 1}, f, indent=4)
     output_dir = str(tmp_path / 'output')
     os.makedirs(output_dir)
     state = LoopState(total_iterations=10, output_folder=output_dir)
-    sm = _make_mock_sm(10)
+    sm = SettingsManager(json_path, {})
     state.init_pre_elaborated(sm, json_path, {})
     state.set_settings_manager(sm)
     image_store = FilesystemImageStore(output_dir)
@@ -292,3 +263,145 @@ class TestOverridePauseCheck:
                 data=json.dumps({'iteration': 1, 'overrides': {'cfg': '7.0'}}),
                 content_type='application/json')
             assert resp.status_code == 200
+
+
+def _post(client, url, **body):
+    resp = client.post(url, data=json.dumps(body), content_type='application/json')
+    return resp.status_code, resp.get_json()
+
+
+@pytest.mark.filterwarnings("ignore")
+class TestOverrideValidation:
+    """Mistakes must be reported when they are made, not when the frame is generated."""
+
+    @pytest.mark.parametrize('overrides, message', [
+        ({'transforms': [{'name': 'zoom_inn', 'zoom_amt': 0.1}]}, "Unknown transform 'zoom_inn'"),
+        ({'transforms': [{'name': 'zoom_in'}]}, 'missing required params'),
+        ({'transforms': [{'name': 'zoom_in', 'zoom_amt': '0.1*q'}]}, 'undefined variable: q'),
+        ({'denoise_amt': '0.1*q'}, 'undefined variable: q'),
+        ({'cfg': 'print'}, 'undefined variable: print'),
+        ({'canny': {'low_thresh': 0.1, 'high_thresh': 0.2, 'strength': -1}}, 'must not be negative'),
+        ({'prompt': 7}, 'prompt'),
+        ({'nonsense': 1}, 'not allowed'),
+    ])
+    @pytest.mark.parametrize('mode', ['frame', 'formula'])
+    def test_bad_values_are_rejected_and_nothing_changes(self, app_with_overrides, mode, overrides, message):
+        app, state = app_with_overrides
+        state.pause()
+        before = state.get_pre_elaborated(1).to_dict()
+        with app.test_client() as client:
+            status, data = _post(client, f'/api/override/{mode}', iteration=1, overrides=overrides)
+        assert status == 400
+        assert message in data['error']
+        assert state.get_pre_elaborated(1).to_dict() == before
+
+    def test_expression_in_a_frame_override_is_evaluated_for_that_frame(self, app_with_overrides):
+        app, state = app_with_overrides
+        state.pause()
+        with app.test_client() as client:
+            assert _post(client, '/api/override/frame', iteration=4, overrides={'denoise_amt': '0.1*n'})[0] == 200
+        assert state.get_pre_elaborated(4).denoise_amt == 0.4
+        assert state.get_pre_elaborated(5).denoise_amt == 0.5
+
+    def test_iteration_out_of_range(self, app_with_overrides):
+        app, state = app_with_overrides
+        state.pause()
+        with app.test_client() as client:
+            assert _post(client, '/api/override/frame', iteration=10, overrides={'cfg': 5})[0] == 400
+
+    def test_allowed_after_the_run_completes(self, app_with_overrides):
+        """So that a finished run can still be adjusted and rerolled."""
+        app, state = app_with_overrides
+        state.set_status(LoopStatus.COMPLETED)
+        with app.test_client() as client:
+            assert _post(client, '/api/override/frame', iteration=1, overrides={'cfg': 5})[0] == 200
+
+
+class TestCommandChecks:
+    def test_restart_beyond_the_latest_image_is_rejected(self, app_and_state):
+        app, state, _ = app_and_state
+        state.set_latest_image_index(4)
+        with app.test_client() as client:
+            assert _post(client, '/api/restart', from_image_index=6)[0] == 400
+            assert _post(client, '/api/restart', from_image_index=5)[0] == 200
+
+    def test_pausing_a_finished_loop_is_rejected(self, app_and_state):
+        app, state, _ = app_and_state
+        state.set_status(LoopStatus.COMPLETED)
+        with app.test_client() as client:
+            assert _post(client, '/api/pause')[0] == 409
+
+    def test_active_run_cannot_be_deleted(self, app_and_state, monkeypatch):
+        app, _, tmp_path = app_and_state
+        monkeypatch.setattr('interactive.flask_app._get_output_dir', lambda: str(tmp_path.parent))
+        with app.test_client() as client:
+            assert client.delete(f'/api/output-folders/{tmp_path.name}').status_code == 409
+        assert tmp_path.exists()
+
+    def test_workflow_outside_the_user_folder_cannot_be_deleted(self, app_and_state, monkeypatch):
+        """'user_backup' starts with 'user' but is a different folder."""
+        app, _, tmp_path = app_and_state
+        monkeypatch.setattr('interactive.flask_app._get_data_dir', lambda: str(tmp_path))
+        (tmp_path / 'user').mkdir()
+        (tmp_path / 'user_backup').mkdir()
+        victim = tmp_path / 'user_backup' / 'a.json'
+        victim.write_text('{}')
+        with app.test_client() as client:
+            for path in (str(victim), str(tmp_path / 'user' / '..' / 'user_backup' / 'a.json')):
+                resp = client.delete('/api/workflows', data=json.dumps({'path': path}), content_type='application/json')
+                assert resp.status_code == 403
+        assert victim.exists()
+
+
+class TestExport:
+    @pytest.mark.parametrize('store_class', [FilesystemImageStore, ZipImageStore])
+    def test_export_works_for_both_kinds_of_storage(self, tmp_path, store_class):
+        state = LoopState(total_iterations=3, output_folder=str(tmp_path))
+        store = store_class(str(tmp_path))
+        for i in range(3):
+            store.write_image(f'loop_img_{i:06}.png', Image.new('RGB', (32, 32), (i * 80, 0, 0)))
+        app = create_app(_TestAppState(state, image_store=store))
+        with app.test_client() as client:
+            assert _post(client, '/api/export', format='gif', filename='x')[0] == 200
+            deadline = time.monotonic() + 10
+            while state.get_export_status() == 'running' and time.monotonic() < deadline:
+                time.sleep(0.02)
+        assert (state.get_export_status(), state.get_export_error()) == ('done', None)
+        assert (tmp_path / 'x.gif').exists()
+
+
+class TestWhatThePagesNeed:
+    def test_thumbnail_is_scaled_and_never_enlarged(self, app_and_state):
+        app, _, tmp_path = app_and_state
+        Image.new('RGB', (200, 100)).save(tmp_path / 'loop_img_000001.png')
+        client = app.test_client()
+        for asked, expected in ((80, (80, 40)), (4000, (200, 100))):
+            resp = client.get(f'/api/image/1?width={asked}')
+            assert resp.mimetype == 'image/jpeg'
+            assert Image.open(io.BytesIO(resp.data)).size == expected
+
+    def test_scenes_have_a_position_and_title(self, app_with_overrides):
+        app = app_with_overrides[0]
+        scenes = app.test_client().get('/api/scenes').get_json()['scenes']
+        assert scenes[0]['start'] == 1
+        assert all(b['start'] == a['start'] + a['length'] for a, b in zip(scenes, scenes[1:]))
+        assert all(isinstance(s['title'], str) for s in scenes)
+
+    def test_workflow_list_reports_broken_and_suspicious_files(self, app_and_state, monkeypatch):
+        app, _, tmp_path = app_and_state
+        monkeypatch.setattr('interactive.flask_app._get_data_dir', lambda: str(tmp_path / 'data'))
+        (tmp_path / 'data').mkdir()
+        scene = {'loop_iterations': 4, 'prompt': 'a cat, vivid', 'denoise_amt': 0.5, 'seed': 1}
+        files = {
+            'good.json': [scene],
+            'broken.json': [{**scene, 'cfg': 'nope(n)'}],
+            'hot.json': [scene, {**scene, 'denoise_amt': '0.5 + 0.2*n'}],
+        }
+        for name, settings in files.items():
+            (tmp_path / 'data' / name).write_text(json.dumps({'all_settings': settings, 'version': 1}))
+        found = {w['name']: w for w in app.test_client().get('/api/workflows').get_json()['workflows']}
+        assert found['good.json']['scenes'] == [{'start': 1, 'length': 4, 'title': 'a cat'}]
+        assert (found['good.json']['error'], found['good.json']['warnings']) == (None, [])
+        assert 'nope' in found['broken.json']['error']
+        assert found['hot.json']['error'] is None
+        assert found['hot.json']['warnings'][0].startswith('Scene 2: denoise reaches 1.90')

@@ -2,7 +2,7 @@ import json
 import pytest
 from unittest.mock import patch, MagicMock, mock_open
 
-from utils.comfyui_client import ComfyUIClient
+from utils.comfyui_client import ComfyUIClient, is_connection_error
 
 
 @pytest.fixture
@@ -223,3 +223,45 @@ class TestRetryLogic:
         with patch("utils.comfyui_client.requests.request", return_value=mock_resp):
             with pytest.raises(req_module.HTTPError):
                 client.get_history("abc-123")
+
+
+class TestRejectedWorkflow:
+    def test_says_which_node_is_wrong_and_does_not_retry(self, client):
+        import requests as req_module
+        resp = MagicMock(status_code=400)
+        resp.json.return_value = {
+            "error": {"message": "Prompt outputs failed validation"},
+            "node_errors": {"2": {"class_type": "LoraLoader", "errors": [
+                {"message": "Value not in list", "details": "lora_name: 'gone.safetensors' not in [...]"}]}},
+        }
+        resp.raise_for_status.side_effect = req_module.HTTPError("Bad Request", response=resp)
+        with patch("utils.comfyui_client.websocket.create_connection"):
+            with patch("utils.comfyui_client.requests.request", return_value=resp) as mock_request:
+                with pytest.raises(RuntimeError, match="LoraLoader.*gone.safetensors"):
+                    client.execute_workflow({})
+        assert mock_request.call_count == 1
+
+    def test_interrupted_job_does_not_hang(self, client):
+        ws = MagicMock()
+        ws.recv.side_effect = [json.dumps({"type": "execution_interrupted", "data": {"prompt_id": "a"}})]
+        with pytest.raises(RuntimeError, match="interrupted"):
+            client._wait_for_completion(ws, "a")
+
+
+class TestIsConnectionError:
+    @pytest.mark.parametrize('error, expected', [
+        (ConnectionError(), True), (TimeoutError(), True),
+        (RuntimeError("bad lora"), False), (FileNotFoundError(), False), (KeyError('x'), False),
+    ])
+    def test_classification(self, error, expected):
+        assert is_connection_error(error) is expected
+
+
+def test_uploads_reuse_one_file_per_client(client):
+    """ComfyUI never deletes uploads, so a new name per frame fills its disk."""
+    with patch("utils.comfyui_client.requests.request") as mock_request:
+        with patch("builtins.open", mock_open(read_data=b"png")):
+            client.upload_image("/tmp/a.png")
+            client.upload_image("/tmp/b.png")
+    names = [c.kwargs["files"]["image"][0] for c in mock_request.call_args_list]
+    assert names[0] == names[1]

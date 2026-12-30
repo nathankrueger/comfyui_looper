@@ -14,9 +14,10 @@ from interactive.loop_state import LoopState, LoopStatus
 from interactive.app_state import AppState
 from image_processing.animator import make_animation, get_image_paths
 from utils.json_spec import (
-    EMPTY_OBJECT, EMPTY_LIST, SettingsManager,
-    serialize_override_value, deserialize_override_value,
+    EMPTY_OBJECT, EMPTY_LIST, OverrideError, SettingsManager,
+    parse_overrides, serialize_override_value,
 )
+from utils.util import get_loop_img_filename
 
 IMAGE_EXTENSIONS = {'.png', '.jpg', '.jpeg', '.bmp', '.webp'}
 
@@ -26,8 +27,10 @@ def _strip_json_comments(text: str) -> str:
     return re.sub(r'^\s*//.*$', '', text, flags=re.MULTILINE)
 
 
-def _loop_img_filename(idx: int) -> str:
-    return f"loop_img_{idx:06}.png"
+def _is_within(path: str, directory: str) -> bool:
+    """Whether a path is inside a directory, after resolving any '..' and links."""
+    path, directory = os.path.realpath(path), os.path.realpath(directory)
+    return path != directory and os.path.commonpath([path, directory]) == directory
 
 
 def _get_data_dir() -> str:
@@ -39,6 +42,19 @@ def _get_data_dir() -> str:
 def _get_output_dir() -> str:
     """Return the path to the output/ directory at project root."""
     return os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), 'output')
+
+
+def _describe_scenes(sm: SettingsManager) -> list[dict]:
+    """Where each scene starts (as an image number), how long it is, and what it shows."""
+    scenes = []
+    for ls in sm.workflow.all_settings:
+        prompt = sm.get_setting_for_iter('prompt', ls.offset) or ''
+        scenes.append({
+            'start': ls.offset + 1,
+            'length': ls.loop_iterations,
+            'title': prompt.split(',')[0].strip()[:60],
+        })
+    return scenes
 
 
 def create_app(app_state: AppState) -> Flask:
@@ -84,16 +100,22 @@ def create_app(app_state: AppState) -> Flask:
                 full_path = os.path.join(directory, f)
                 if not os.path.isfile(full_path):
                     continue
+                total, scenes, problems, error = None, [], [], None
                 try:
                     sm = SettingsManager(full_path, {})
                     sm.validate()
                     total = sm.get_total_iterations()
-                except Exception:
-                    total = None
+                    scenes = _describe_scenes(sm)
+                    problems = sm.get_warnings()
+                except Exception as e:
+                    error = str(e) or type(e).__name__
                 workflows.append({
                     'name': f,
                     'path': full_path,
                     'total_iterations': total,
+                    'scenes': scenes,
+                    'warnings': problems,
+                    'error': error,
                     'source': source_label,
                 })
 
@@ -113,9 +135,7 @@ def create_app(app_state: AppState) -> Flask:
         input_img = data.get('input_img')  # None=CLI default, ""=txt2img, path=use image
         # Validate image path if provided and non-empty
         if input_img:
-            img_dir = os.path.abspath(os.path.join(_get_data_dir(), 'img'))
-            abs_img = os.path.abspath(input_img)
-            if not abs_img.startswith(img_dir) or not os.path.isfile(abs_img):
+            if not _is_within(input_img, os.path.join(_get_data_dir(), 'img')) or not os.path.isfile(input_img):
                 return jsonify({'error': 'Invalid input image path'}), 400
         try:
             result = app_state.start_loop(json_file, output_folder, input_img=input_img)
@@ -209,6 +229,9 @@ def create_app(app_state: AppState) -> Flask:
         # Prevent path traversal
         if os.path.abspath(folder) != os.path.join(os.path.abspath(output_dir), name):
             return jsonify({'error': 'Invalid folder name'}), 400
+        current = app_state.get_current_output_folder()
+        if current and os.path.realpath(current) == os.path.realpath(folder):
+            return jsonify({'error': 'This run is active. Stop it first.'}), 409
         shutil.rmtree(folder)
         return jsonify({'status': 'deleted'})
 
@@ -280,9 +303,8 @@ def create_app(app_state: AppState) -> Flask:
         if not path or not os.path.isfile(path):
             return jsonify({'error': 'File not found'}), 404
         # Verify it's within the data directory
-        data_dir = os.path.abspath(_get_data_dir())
         abs_path = os.path.abspath(path)
-        if not abs_path.startswith(data_dir):
+        if not _is_within(abs_path, _get_data_dir()):
             return jsonify({'error': 'Access denied'}), 403
         with open(abs_path, 'r', encoding='utf-8') as f:
             content = f.read()
@@ -297,10 +319,8 @@ def create_app(app_state: AppState) -> Flask:
         if not path or not content:
             return jsonify({'error': 'path and content are required'}), 400
         # Only allow saving to data/user/
-        data_dir = os.path.abspath(_get_data_dir())
-        user_dir = os.path.abspath(os.path.join(data_dir, 'user'))
         abs_path = os.path.abspath(path)
-        if not abs_path.startswith(user_dir):
+        if not _is_within(abs_path, os.path.join(_get_data_dir(), 'user')):
             return jsonify({'error': 'Can only edit user workflows'}), 403
         if not os.path.isfile(abs_path):
             return jsonify({'error': 'File not found'}), 404
@@ -319,10 +339,8 @@ def create_app(app_state: AppState) -> Flask:
         path = data.get('path')
         if not path:
             return jsonify({'error': 'path is required'}), 400
-        data_dir = os.path.abspath(_get_data_dir())
-        user_dir = os.path.abspath(os.path.join(data_dir, 'user'))
         abs_path = os.path.abspath(path)
-        if not abs_path.startswith(user_dir):
+        if not _is_within(abs_path, os.path.join(_get_data_dir(), 'user')):
             return jsonify({'error': 'Can only delete user workflows'}), 403
         if not os.path.isfile(abs_path):
             return jsonify({'error': 'File not found'}), 404
@@ -381,9 +399,8 @@ def create_app(app_state: AppState) -> Flask:
         path = request.args.get('path')
         if not path:
             return jsonify({'error': 'path required'}), 400
-        img_dir = os.path.abspath(_get_img_dir())
         abs_path = os.path.abspath(path)
-        if not abs_path.startswith(img_dir) or not os.path.isfile(abs_path):
+        if not _is_within(abs_path, _get_img_dir()) or not os.path.isfile(abs_path):
             return jsonify({'error': 'Not found'}), 404
         return send_file(abs_path)
 
@@ -421,10 +438,7 @@ def create_app(app_state: AppState) -> Flask:
         sm = state.get_settings_manager()
         if sm is None:
             return jsonify({'scenes': []})
-        scenes = []
-        for ls in sm.workflow.all_settings:
-            scenes.append({'start': ls.offset + 1, 'length': ls.loop_iterations})
-        return jsonify({'scenes': scenes})
+        return jsonify({'scenes': _describe_scenes(sm)})
 
     @app.route('/api/image/<int:index>')
     def api_image(index: int):
@@ -434,10 +448,19 @@ def create_app(app_state: AppState) -> Flask:
         image_store = app_state.get_image_store()
         if image_store is None:
             return jsonify({'error': 'No active loop'}), 503
-        filename = _loop_img_filename(index)
+        filename = get_loop_img_filename(index)
         if not image_store.has_image(filename):
             return jsonify({'error': f'Image {index} not found'}), 404
         image_bytes = image_store.read_image_bytes(filename)
+        width = request.args.get('width', type=int)
+        if width:
+            img = Image.open(io.BytesIO(image_bytes)).convert('RGB')
+            width = min(max(width, 16), img.width)
+            img.thumbnail((width, img.height))
+            buf = io.BytesIO()
+            img.save(buf, format='JPEG', quality=80)
+            buf.seek(0)
+            return send_file(buf, mimetype='image/jpeg')
         quality = request.args.get('quality', 'png').lower()
         if quality.startswith('jpg') and quality[3:].isdigit():
             level = min(max(int(quality[3:]), 1), 10)
@@ -475,7 +498,8 @@ def create_app(app_state: AppState) -> Flask:
         state = _require_loop_state()
         if state is None:
             return jsonify({'error': 'No active loop'}), 503
-        state.pause()
+        if not state.pause():
+            return jsonify({'error': f'Nothing to pause: the loop is {state.get_status().value}'}), 409
         return jsonify({'status': 'paused'})
 
     @app.route('/api/resume', methods=['POST'])
@@ -493,8 +517,12 @@ def create_app(app_state: AppState) -> Flask:
             return jsonify({'error': 'No active loop'}), 503
         data = request.get_json()
         from_image_index = data.get('from_image_index')
-        if from_image_index is None or from_image_index < 1:
-            return jsonify({'error': 'from_image_index must be >= 1'}), 400
+        # One past the latest image is allowed: it is the next one to be generated.
+        newest = min(state.get_latest_image_index() + 1, state.get_total_iterations())
+        if not isinstance(from_image_index, int) or not 1 <= from_image_index <= newest:
+            return jsonify({'error': f'from_image_index must be between 1 and {newest}'}), 400
+        if state.get_status() == LoopStatus.STOPPED:
+            return jsonify({'error': 'The loop has stopped'}), 409
 
         state.request_restart(from_image_index)
         return jsonify({'status': 'restart_requested', 'from_image_index': from_image_index})
@@ -650,9 +678,30 @@ def create_app(app_state: AppState) -> Flask:
             return None
         return serialize_override_value(val)
 
-    def _deserialize_override(key, value):
-        """Convert a JSON override value to the appropriate Python type for setattr."""
-        return deserialize_override_value(key, value)
+    def _read_overrides(for_section: bool):
+        """Read and check an override request. Returns (state, sm, iteration, overrides).
+        Raises OverrideError, whose second argument is the HTTP status to respond with."""
+        state = _require_loop_state()
+        if state is None:
+            raise OverrideError('No active loop', 503)
+        if state.get_status() == LoopStatus.RUNNING:
+            raise OverrideError('Pause the loop before applying overrides', 409)
+        sm = state.get_settings_manager()
+        if sm is None:
+            raise OverrideError('Settings manager not ready', 503)
+        data = request.get_json()
+        iteration = data.get('iteration')
+        if not isinstance(iteration, int) or not 0 <= iteration < sm.get_total_iterations():
+            raise OverrideError(f'iteration must be between 0 and {sm.get_total_iterations() - 1}', 400)
+        raw = data.get('overrides', {})
+        for key in raw:
+            if key not in OVERRIDE_ALLOWED_FIELDS:
+                raise OverrideError(f'Field {key} not allowed', 400)
+        return state, sm, iteration, parse_overrides(sm, iteration, raw, for_section=for_section)
+
+    @app.errorhandler(OverrideError)
+    def handle_override_error(e: OverrideError):
+        return jsonify({'error': e.args[0]}), e.args[1] if len(e.args) > 1 else 400
 
     @app.route('/api/settings/<int:index>/raw')
     def api_settings_raw(index: int):
@@ -676,69 +725,28 @@ def create_app(app_state: AppState) -> Flask:
 
     @app.route('/api/override/frame', methods=['POST'])
     def api_override_frame():
-        state = _require_loop_state()
-        if state is None:
-            return jsonify({'error': 'No active loop'}), 503
-        if state.get_status() != LoopStatus.PAUSED:
-            return jsonify({'error': 'Pause the loop before applying overrides'}), 409
-        data = request.get_json()
-        iteration = data.get('iteration')
-        overrides_raw = data.get('overrides', {})
-        if iteration is None:
-            return jsonify({'error': 'iteration required'}), 400
-        overrides = {}
-        for key, value in overrides_raw.items():
-            if key not in OVERRIDE_ALLOWED_FIELDS:
-                return jsonify({'error': f'Field {key} not allowed'}), 400
-            overrides[key] = _deserialize_override(key, value)
-        try:
-            state.apply_frame_override(iteration, overrides)
-        except KeyError as e:
-            return jsonify({'error': str(e)}), 400
+        state, _sm, iteration, overrides = _read_overrides(for_section=False)
+        state.apply_frame_override(iteration, overrides)
         state.persist_overrides()
-        return jsonify({'status': 'ok', 'iteration': iteration, 'overrides': list(overrides.keys())})
+        return jsonify({'status': 'ok', 'iteration': iteration, 'overrides': list(overrides)})
 
     @app.route('/api/override/formula', methods=['POST'])
     def api_override_formula():
-        state = _require_loop_state()
-        if state is None:
-            return jsonify({'error': 'No active loop'}), 503
-        if state.get_status() != LoopStatus.PAUSED:
-            return jsonify({'error': 'Pause the loop before applying overrides'}), 409
-        data = request.get_json()
-        iteration = data.get('iteration')
-        overrides = data.get('overrides', {})
-        if iteration is None:
-            return jsonify({'error': 'iteration required'}), 400
-        sm = state.get_settings_manager()
-        if sm is None:
-            return jsonify({'error': 'Settings manager not ready'}), 503
-        _section_idx, loopsetting = sm.get_loopsettings_for_iter(iteration)
-        formula_tracked = {}
+        state, sm, iteration, overrides = _read_overrides(for_section=True)
+        section_idx, section = sm.get_loopsettings_for_iter(iteration)
         for key, value in overrides.items():
-            if key not in OVERRIDE_ALLOWED_FIELDS:
-                return jsonify({'error': f'Field {key} not allowed'}), 400
-            # For formula mode: EXPR fields keep strings as expressions,
-            # complex types get deserialized to proper objects
-            if key in ('loras', 'canny', 'con_deltas', 'transforms'):
-                deserialized = _deserialize_override(key, value)
-                setattr(loopsetting, key, deserialized)
-                formula_tracked[key] = deserialized
-            else:
-                # Strings stay as strings (expressions), primitives pass through
-                setattr(loopsetting, key, value)
-                formula_tracked[key] = value
-        state.record_formula_override(_section_idx, formula_tracked)
+            setattr(section, key, value)
+        state.record_formula_override(section_idx, overrides)
         state.re_elaborate_from(iteration, sm)
         state.persist_overrides()
-        return jsonify({'status': 'ok', 'section_idx': _section_idx})
+        return jsonify({'status': 'ok', 'section_idx': section_idx})
 
     @app.route('/api/override/frame/<int:iteration>', methods=['DELETE'])
     def api_delete_frame_override(iteration: int):
         state = _require_loop_state()
         if state is None:
             return jsonify({'error': 'No active loop'}), 503
-        if state.get_status() != LoopStatus.PAUSED:
+        if state.get_status() == LoopStatus.RUNNING:
             return jsonify({'error': 'Pause the loop before removing overrides'}), 409
         sm = state.get_settings_manager()
         if sm is None:
@@ -752,7 +760,7 @@ def create_app(app_state: AppState) -> Flask:
         state = _require_loop_state()
         if state is None:
             return jsonify({'error': 'No active loop'}), 503
-        if state.get_status() != LoopStatus.PAUSED:
+        if state.get_status() == LoopStatus.RUNNING:
             return jsonify({'error': 'Pause the loop before removing overrides'}), 409
         json_file = state.get_json_file()
         animation_params = state.get_animation_params()

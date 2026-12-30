@@ -34,6 +34,18 @@ class WorkflowEngine:
         else:
             return None
     
+    def apply_defaults(self, loopsettings: LoopSettings):
+        """
+        Fill in any unset settings with this engine's defaults
+        """
+
+        for setting in fields(loopsettings):
+            value = getattr(loopsettings, setting.name)
+            if value is None or value == []:
+                default = self.get_default_for_setting(setting.name)
+                if default is not None:
+                    setattr(loopsettings, setting.name, default)
+
     def resize_images_for_model(self, input_path: str, output_paths: list[str]):
         """
         Used to appropriately resize images for a given model
@@ -66,6 +78,33 @@ class WorkflowEngine:
         # override me
         return None
 
+def save_frame(
+    image: Image.Image,
+    loopsettings: LoopSettings,
+    image_index: int,
+    loop_img_path: str,
+    image_store: ImageStore,
+    log_file: IO[str],
+) -> str:
+    """
+    Save a finished frame as both the working image and the numbered archive image,
+    with its settings embedded in each PNG and appended to the log. Returns the settings JSON.
+    """
+
+    settings_json = loopsettings.to_json(indent=4)
+    pnginfo = PngInfo()
+    pnginfo.add_text(key='looper_settings', value=settings_json, zip=False)
+
+    os.makedirs(os.path.dirname(loop_img_path) or '.', exist_ok=True)
+    image.save(loop_img_path, pnginfo=pnginfo, compress_level=0)
+
+    filename = get_loop_img_filename(image_index)
+    image_store.write_image(filename, image, png_info=pnginfo)
+
+    log_file.write(f"{filename}:\n{settings_json}\n\n")
+    log_file.flush()
+    return settings_json
+
 def looper_main(
     engine: WorkflowEngine,
     loop_img_path: str,
@@ -80,6 +119,8 @@ def looper_main(
 ):
     sm = SettingsManager(json_file, animation_params)
     sm.validate()
+    for warning in sm.get_warnings():
+        print(f'Warning: {warning}')
 
     engine.setup()
     prev_seed = None
@@ -101,13 +142,7 @@ def looper_main(
         sm.update_seed(iter, seed)
         prev_seed = seed
 
-        # set defaults as needed
-        for setting in fields(loopsettings):
-            setting_name = setting.name
-            setting_val = loopsettings.__getattribute__(setting_name)
-            if setting_val is None or (isinstance(setting_val, list) and len(setting_val) == 0):
-                if (setting_val_default := engine.get_default_for_setting(setting_name)) is not None:
-                    loopsettings.__setattr__(setting_name, setting_val_default)
+        engine.apply_defaults(loopsettings)
 
         # load in image & apply transforms
         auto_params = AutomaticTransformParams(n=iter, offset=loopsettings.offset, total_n=total_iter, wavefile=sm.get_wavefile())
@@ -120,22 +155,7 @@ def looper_main(
         # generate the image in a workflow specific manner
         result_image = engine.compute_iteration(image, loopsettings)
 
-        # save the images -- loop filename, and requested output
-        loopsettings_json = loopsettings.to_json(indent=4)
-        pnginfo = PngInfo()
-        pnginfo.add_text(key='looper_settings', value=loopsettings_json, zip=False)
-
-        # always save the working loop image to disk
-        os.makedirs(os.path.dirname(loop_img_path) or '.', exist_ok=True)
-        result_image.save(loop_img_path, pnginfo=pnginfo, compress_level=0)
-
-        # save the numbered archive image via the store
-        output_image_filename = get_loop_img_filename(iter+1)
-        image_store.write_image(output_image_filename, result_image, png_info=pnginfo)
-
-        # add entry to the logfile
-        log_file.write(f"{get_loop_img_filename(iter+1)}:\n{loopsettings_json}\n\n")
-        log_file.flush()
+        save_frame(result_image, loopsettings, iter + 1, loop_img_path, image_store, log_file)
 
     # save animation
     if animation_file is not None:

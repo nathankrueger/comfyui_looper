@@ -19,6 +19,15 @@ KEEPALIVE_INTERVAL_SECS = 5  # seconds between probes
 KEEPALIVE_COUNT = 3          # probes before declaring dead
 
 
+def is_connection_error(exc: BaseException) -> bool:
+    """Whether an error means the ComfyUI server is unreachable, so trying again may help."""
+    return isinstance(exc, (
+        ConnectionError, TimeoutError,
+        requests.ConnectionError, requests.Timeout,
+        websocket.WebSocketException,
+    ))
+
+
 class ComfyUIClient:
     """HTTP/WebSocket client for communicating with a running ComfyUI server."""
 
@@ -35,9 +44,13 @@ class ComfyUIClient:
             raise ConnectionError(f"Cannot connect to ComfyUI server at {self.server_url}")
 
     def upload_image(self, local_path: str, filename: str = None) -> str:
-        """Upload an image to ComfyUI's input folder. Returns the server-side filename."""
+        """Upload an image to ComfyUI's input folder. Returns the server-side filename.
+
+        By default each client overwrites its own single file, because ComfyUI never
+        cleans that folder. ComfyUI re-reads the file when its contents change.
+        """
         if filename is None:
-            filename = f"looper_input_{uuid.uuid4().hex[:8]}.png"
+            filename = f"looper_input_{self.client_id[:8]}.png"
 
         with open(local_path, "rb") as f:
             files = {"image": (filename, f, "image/png")}
@@ -118,10 +131,26 @@ class ComfyUIClient:
     def _queue_prompt(self, workflow: dict) -> str:
         """Submit a workflow to the prompt queue. Returns the prompt_id."""
         payload = {"prompt": workflow, "client_id": self.client_id}
-        resp = self._request_with_retry(
-            "POST", f"{self.server_url}/prompt", json=payload, timeout=30
-        )
+        try:
+            resp = self._request_with_retry(
+                "POST", f"{self.server_url}/prompt", json=payload, timeout=30
+            )
+        except requests.HTTPError as e:
+            raise RuntimeError(f"ComfyUI rejected the workflow: {self._describe_rejection(e.response)}") from e
         return resp.json()["prompt_id"]
+
+    @staticmethod
+    def _describe_rejection(response) -> str:
+        """Pull the useful part (e.g. which LoRA is missing) out of a failed /prompt response."""
+        try:
+            data = response.json()
+            details = [
+                f"{node['class_type']}: {err['message']} ({err['details']})"
+                for node in data.get("node_errors", {}).values() for err in node["errors"]
+            ]
+            return "; ".join(details) or data["error"]["message"]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return f"HTTP {getattr(response, 'status_code', '?')}"
 
     def _wait_for_completion(self, ws, prompt_id: str):
         """Block until the given prompt finishes executing, using an already-connected WebSocket.
@@ -145,6 +174,10 @@ class ComfyUIClient:
                     raise RuntimeError(
                         f"ComfyUI execution error: {data.get('exception_message', 'unknown error')}"
                     )
+
+            elif msg_type == "execution_interrupted":
+                if message.get("data", {}).get("prompt_id") == prompt_id:
+                    raise RuntimeError("The job was interrupted in ComfyUI")
 
     def get_history(self, prompt_id: str) -> dict:
         """Get execution history/results for a prompt."""

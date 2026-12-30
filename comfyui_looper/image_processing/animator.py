@@ -4,8 +4,7 @@ import re
 import tempfile
 from typing import Any, Callable, Optional
 import argparse
-from moviepy import VideoClip, ImageSequenceClip, AudioFileClip
-from imageio.v3 import imread
+from moviepy import VideoClip, AudioFileClip
 import numpy as np
 from proglog import ProgressBarLogger
 import glob
@@ -77,17 +76,25 @@ def get_animation_param_value(param_name: str, animation_params: dict[str, str])
         case _:
             return None
 
+def _image_number(path: str, position: int) -> int:
+    match = re.search(r'(\d+)$', Path(path).stem)
+    return int(match.group(1)) if match else position
+
 def get_image_paths(input_folder: str, params: dict[str, str] = None) -> list[str]:
     # find all images
-    frame_paths = sorted([img_path for img_path in glob.glob(f'{input_folder}/*{IMG_TYPE}')])
+    frame_paths = sorted(glob.glob(f'{input_folder}/*{IMG_TYPE}'))
 
     # apply frame range if specified
     if params is not None:
         start_frame = int(params.get('start_frame', 0))
         end_frame = int(params.get('end_frame', -1))
         if start_frame > 0 or end_frame >= 0:
-            end_idx = (end_frame + 1) if end_frame >= 0 else len(frame_paths)
-            frame_paths = frame_paths[start_frame:end_idx]
+            # Go by the number in the filename, not the position in the list: a run with no
+            # starting image has no image 0, which would shift everything by one.
+            frame_paths = [
+                path for position, path in enumerate(frame_paths)
+                if start_frame <= _image_number(path, position) and (end_frame < 0 or _image_number(path, position) <= end_frame)
+            ]
 
     if params is not None:
         if 'bounce' in params:
@@ -147,7 +154,7 @@ def make_gif(input_folder: str, gif_output: str, params: dict[str, str] = None,
         frame_one.save(
             gif_output,
             format='gif',
-            append_images=frames,
+            append_images=frames[1:],
             save_all=True,
             duration=frame_delay,
             loop=0,
@@ -162,27 +169,39 @@ def make_gif(input_folder: str, gif_output: str, params: dict[str, str] = None,
     if progress_callback:
         progress_callback(1.0, 'done')
 
+def _load_video_frame(path: str, max_dim: int) -> np.ndarray:
+    """Load an image scaled to fit max_dim, with the even width and height that H.264 needs."""
+    with Image.open(path) as img:
+        frame = img.convert('RGB')
+    scale = min(1.0, max_dim / max(frame.size)) if max_dim > 0 else 1.0
+    size = tuple(max(2, round(side * scale / 2) * 2) for side in frame.size)
+    if size != frame.size:
+        frame = frame.resize(size, Image.LANCZOS)
+    return np.asarray(frame)
+
 def make_mp4(input_folder: str, mp4_output: str, params: dict[str, str] = None,
              progress_callback: ProgressCallback = None):
     v_bitrate = get_animation_param_value('v_bitrate', params)
     frame_delay = int(get_animation_param_value('frame_delay', params))
-    fps = int(float(1) / float(frame_delay / 1000.0))
+    max_dim = int(get_animation_param_value('max_dim', params))
+    # Not rounded: at 110 ms, 9 fps instead of 9.09 would drift a second off the audio every 100 s
+    fps = 1000.0 / frame_delay
 
     frame_paths = get_image_paths(input_folder=input_folder, params=params)
 
     if progress_callback:
         progress_callback(0.0, 'encoding')
 
-    # Use lazy VideoClip instead of ImageSequenceClip to avoid loading all
+    # Use a lazy VideoClip rather than ImageSequenceClip to avoid loading all
     # frames upfront for dimension validation. Frames load on-demand during
     # encoding, tracked by the proglog logger.
     _cache_idx = [-1]
     _cache_frame = [None]
 
     def frame_function(t):
-        idx = min(int(t * fps), len(frame_paths) - 1)
+        idx = min(int(t * fps + 1e-6), len(frame_paths) - 1)
         if idx != _cache_idx[0]:
-            _cache_frame[0] = imread(frame_paths[idx])[:, :, :3]
+            _cache_frame[0] = _load_video_frame(frame_paths[idx], max_dim)
             _cache_idx[0] = idx
         return _cache_frame[0]
 

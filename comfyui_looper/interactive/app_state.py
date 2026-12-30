@@ -1,34 +1,24 @@
-import glob
 import os
 import logging
 import re
 import shutil
 import threading
-import zipfile
-from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 from interactive.loop_state import LoopState
 
-logger = logging.getLogger(__name__)
 from interactive.interactive_loop import interactive_looper_main
 from workflow.engine_factory import create_workflow
 from utils.json_spec import SettingsManager
 from utils.comfyui_client import ComfyUIClient
 from utils.image_store import ImageStore, FilesystemImageStore, ZipImageStore
-from utils.util import get_log_filename, get_loop_img_filename
+from utils.util import PROJECT_ROOT, get_default_output_folder, get_log_filename, get_loop_img_filename
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+logger = logging.getLogger(__name__)
+
 LOG_BASENAME = 'looper_log.log'
 LOOP_IMG = str(PROJECT_ROOT / 'output' / 'looper.png')
-
-
-def get_default_output_folder(json_file: str) -> str:
-    """Generate a default output folder name from the workflow JSON filename and a timestamp."""
-    workflow_name = Path(json_file).stem
-    timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    return str(PROJECT_ROOT / 'output' / f'{workflow_name}_{timestamp}')
 
 
 class AppState:
@@ -57,7 +47,6 @@ class AppState:
         self._loop_thread: Optional[threading.Thread] = None
         self._current_json_file: Optional[str] = None
         self._current_output_folder: Optional[str] = None
-        self._log_file = None
         self._image_store: Optional[ImageStore] = None
 
     def start_loop(self, json_file: str, output_folder: Optional[str] = None, input_img: Optional[str] = None) -> dict:
@@ -110,46 +99,49 @@ class AppState:
 
             loop_state = LoopState(total_iterations=total_iterations, output_folder=output_folder, no_input_image=no_input_image)
 
-            log_filename = get_log_filename(LOG_BASENAME)
-            log_file = open(os.path.join(output_folder, log_filename), 'w', encoding='utf-8')
-
-            self._loop_state = loop_state
-            self._current_json_file = json_file
-            self._current_output_folder = output_folder
-            self._log_file = log_file
-
-            def run_loop():
-                try:
-                    interactive_looper_main(
-                        engine=engine,
-                        loop_img_path=LOOP_IMG,
-                        output_folder=output_folder,
-                        json_file=json_file,
-                        animation_file=self._animation_filename,
-                        animation_type=self._animation_type,
-                        animation_params=self._animation_params,
-                        log_file=log_file,
-                        state=loop_state,
-                        image_store=image_store,
-                        no_input_image=no_input_image,
-                    )
-                except Exception as e:
-                    logger.error("Loop thread error: %s", e, exc_info=True)
-                finally:
-                    try:
-                        log_file.close()
-                    except Exception:
-                        pass
-
-            thread = threading.Thread(target=run_loop, daemon=True)
-            thread.start()
-            self._loop_thread = thread
+            self._launch(engine, json_file, output_folder, loop_state, image_store, no_input_image)
 
             return {
                 'json_file': json_file,
                 'output_folder': output_folder,
                 'total_iterations': total_iterations,
             }
+
+    def _launch(self, engine, json_file: str, output_folder: str, loop_state: LoopState,
+                image_store: ImageStore, no_input_image: bool, start_iter: int = 0):
+        """Open the log and run the loop on a background thread. Call with the lock held."""
+        log_path = os.path.join(output_folder, get_log_filename(LOG_BASENAME))
+        log_file = open(log_path, 'a', encoding='utf-8')
+        if start_iter > 0:
+            log_file.write(f"\n[RESUMED from image {start_iter}]\n")
+            log_file.flush()
+
+        def run_loop():
+            try:
+                interactive_looper_main(
+                    engine=engine,
+                    loop_img_path=LOOP_IMG,
+                    output_folder=output_folder,
+                    json_file=json_file,
+                    animation_file=self._animation_filename,
+                    animation_type=self._animation_type,
+                    animation_params=self._animation_params,
+                    log_file=log_file,
+                    state=loop_state,
+                    image_store=image_store,
+                    no_input_image=no_input_image,
+                    start_iter=start_iter,
+                )
+            except Exception as e:
+                logger.error("Loop thread error: %s", e, exc_info=True)
+            finally:
+                log_file.close()
+
+        self._loop_state = loop_state
+        self._current_json_file = json_file
+        self._current_output_folder = output_folder
+        self._loop_thread = threading.Thread(target=run_loop, daemon=True)
+        self._loop_thread.start()
 
     def resume_loop(self, folder_name: str) -> dict:
         """Resume a previous loop session from an output folder. Starts paused."""
@@ -222,43 +214,8 @@ class AppState:
             loop_state.set_settings_manager(sm)
             loop_state.init_pre_elaborated(sm, json_file, self._animation_params)
 
-            log_filename = get_log_filename(LOG_BASENAME)
-            log_file = open(os.path.join(output_folder, log_filename), 'a', encoding='utf-8')
-            log_file.write(f"\n[RESUMED from image {latest_image_index}]\n")
-            log_file.flush()
-
-            self._loop_state = loop_state
-            self._current_json_file = json_file
-            self._current_output_folder = output_folder
-            self._log_file = log_file
-
-            def run_loop():
-                try:
-                    interactive_looper_main(
-                        engine=engine,
-                        loop_img_path=LOOP_IMG,
-                        output_folder=output_folder,
-                        json_file=json_file,
-                        animation_file=self._animation_filename,
-                        animation_type=self._animation_type,
-                        animation_params=self._animation_params,
-                        log_file=log_file,
-                        state=loop_state,
-                        image_store=image_store,
-                        no_input_image=no_input_image,
-                        start_iter=start_iter,
-                    )
-                except Exception as e:
-                    logger.error("Loop thread error: %s", e, exc_info=True)
-                finally:
-                    try:
-                        log_file.close()
-                    except Exception:
-                        pass
-
-            thread = threading.Thread(target=run_loop, daemon=True)
-            thread.start()
-            self._loop_thread = thread
+            self._launch(engine, json_file, output_folder, loop_state, image_store, no_input_image,
+                         start_iter=start_iter)
 
             return {
                 'json_file': json_file,
@@ -284,11 +241,6 @@ class AppState:
             loop_thread.join(timeout=15)
 
         with self._lock:
-            if self._log_file is not None:
-                try:
-                    self._log_file.close()
-                except Exception:
-                    pass
             if self._image_store is not None:
                 try:
                     self._image_store.close()
@@ -298,7 +250,6 @@ class AppState:
             self._loop_thread = None
             self._current_json_file = None
             self._current_output_folder = None
-            self._log_file = None
             self._image_store = None
 
     def is_loop_running(self) -> bool:

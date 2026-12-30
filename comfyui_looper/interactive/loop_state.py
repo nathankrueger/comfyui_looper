@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import os
 import shutil
 import time
@@ -13,109 +14,52 @@ if TYPE_CHECKING:
     from utils.json_spec import LoopSettings, SettingsManager
 
 
+def _find_json_fields(text: str) -> tuple[str, dict[str, tuple[int, int]], int]:
+    """
+    Locate the top-level fields of a workflow without changing it, so that it can be edited in place
+    and keep its comments. Returns the text with comments blanked out (same length), where each
+    field starts and ends, and where the closing brace is.
+    """
+    plain = re.sub(r'^[ \t]*//.*$', lambda m: ' ' * len(m.group()), text, flags=re.MULTILINE)
+    skip = lambda pos, chars: re.compile(f'[{chars}]*').match(plain, pos).end()
+    decoder = json.JSONDecoder()
+    fields = {}
+    pos = skip(plain.index('{') + 1, r'\s')
+    while plain[pos] != '}':
+        start = pos
+        name, pos = decoder.raw_decode(plain, pos)
+        _, end = decoder.raw_decode(plain, skip(pos, r'\s:'))
+        fields[name] = (start, end)
+        pos = skip(end, r'\s,')
+    return plain, fields, pos
+
+
 def _remove_json_field(text: str, field_name: str) -> str:
-    """Remove a top-level JSON field and its value from text, preserving other content."""
-    lines = text.split('\n')
-
-    # Find the line containing the field key (skip // comment lines)
-    start = None
-    for i, line in enumerate(lines):
-        stripped = line.strip()
-        if stripped.startswith('//'):
-            continue
-        if f'"{field_name}"' in stripped and ':' in stripped:
-            start = i
-            break
-
-    if start is None:
+    """Remove a top-level field, preserving comments. Does nothing if it is absent."""
+    plain, fields, _ = _find_json_fields(text)
+    if field_name not in fields:
         return text
-
-    # Count braces to find the matching closing } of the field value.
-    # Uses a state machine to ignore braces inside JSON string literals.
-    depth = 0
-    end = None
-    found_open = False
-    in_string = False
-    escaped = False
-    for i in range(start, len(lines)):
-        stripped = lines[i].strip()
-        if stripped.startswith('//'):
-            continue
-        for ch in stripped:
-            if escaped:
-                escaped = False
-                continue
-            if ch == '\\':
-                escaped = True
-                continue
-            if ch == '"':
-                in_string = not in_string
-                continue
-            if not in_string:
-                if ch == '{':
-                    depth += 1
-                    found_open = True
-                elif ch == '}':
-                    depth -= 1
-                    if found_open and depth == 0:
-                        end = i
-                        break
-        if end is not None:
-            break
-
-    if end is None:
-        return text  # Could not parse, return unchanged
-
-    # Check if the field's closing line has a trailing comma (field is not last)
-    has_trailing_comma = lines[end].rstrip().endswith('},')
-
-    # Remove lines [start, end] inclusive
-    lines = lines[:start] + lines[end + 1:]
-
-    if not has_trailing_comma:
-        # Field was the last one — remove trailing comma from the previous content line
-        for i in range(start - 1, -1, -1):
-            stripped = lines[i].strip()
-            if stripped and not stripped.startswith('//'):
-                if stripped.endswith(','):
-                    lines[i] = lines[i].rstrip()[:-1]
-                break
-
-    return '\n'.join(lines)
+    start, end = fields[field_name]
+    before = len(plain[:start].rstrip())
+    after = re.compile(r'\s*,').match(plain, end)
+    if after:
+        end = after.end()
+    elif plain[before - 1] == ',':
+        # It was the last field, so the comma before it has to go
+        text = text[:before - 1] + ' ' + text[before:]
+    # Take the indentation with it, but nothing that is only blank because it was a comment
+    start = len(text[:start].rstrip())
+    return text[:start] + text[end:]
 
 
 def _inject_json_field(text: str, field_name: str, value: dict) -> str:
-    """Inject a top-level JSON field before the closing brace, preserving comments."""
-    lines = text.split('\n')
-
-    # Find the last line that is just '}'
-    closing_idx = None
-    for i in range(len(lines) - 1, -1, -1):
-        if lines[i].strip() == '}':
-            closing_idx = i
-            break
-
-    if closing_idx is None:
-        raise ValueError("Could not find closing brace in workflow JSON")
-
-    # Find last non-empty, non-comment line before closing brace and add comma
-    for i in range(closing_idx - 1, -1, -1):
-        stripped = lines[i].strip()
-        if stripped and not stripped.startswith('//'):
-            if not stripped.endswith(','):
-                lines[i] = lines[i].rstrip() + ','
-            break
-
-    # Format value with proper indentation
-    value_json = json.dumps(value, indent=4)
-    value_lines = value_json.split('\n')
-    formatted = ['    "' + field_name + '": ' + value_lines[0]]
-    for vl in value_lines[1:]:
-        formatted.append('    ' + vl)
-
-    # Insert before closing brace
-    result = lines[:closing_idx] + formatted + lines[closing_idx:]
-    return '\n'.join(result)
+    """Add a top-level field after the last one, preserving comments."""
+    plain, fields, closing = _find_json_fields(text)
+    last = len(plain[:closing].rstrip())
+    comma = ',' if fields and plain[last - 1] != ',' else ''
+    formatted = json.dumps({field_name: value}, indent=4)[1:-1].rstrip()
+    rest = text[last:]
+    return text[:last] + comma + formatted + (rest if rest.startswith('\n') else '\n' + rest)
 
 
 def _write_workflow_with_overrides(
@@ -175,6 +119,7 @@ class LoopState:
         self._elaborated_settings: dict[int, str] = {}
         self._pause_event = threading.Event()
         self._pause_event.set()  # starts unpaused
+        self._pause_count = 0
         self._restart_request: Optional[int] = None
         self._error: Optional[str] = None
         self._export_status: Optional[str] = None
@@ -260,10 +205,29 @@ class LoopState:
 
     # --- Pause/resume ---
 
-    def pause(self):
+    def pause(self) -> bool:
+        """Pause the loop. Does nothing if it already stopped or completed, since
+        there is no loop left to resume. Returns whether the loop is now paused."""
         with self._lock:
-            self._pause_event.clear()
-            self._status = LoopStatus.PAUSED
+            if self._status == LoopStatus.RUNNING:
+                self._pause_event.clear()
+                self._pause_count += 1
+                self._status = LoopStatus.PAUSED
+            return self._status == LoopStatus.PAUSED
+
+    def get_pause_count(self) -> int:
+        """How many times the loop has been paused. If this changes while a frame is
+        being computed, that frame used out-of-date settings and must be discarded."""
+        with self._lock:
+            return self._pause_count
+
+    def mark_running(self) -> bool:
+        """Enter RUNNING unless a pause has just been requested. Returns False if paused."""
+        with self._lock:
+            if self._status == LoopStatus.PAUSED:
+                return False
+            self._status = LoopStatus.RUNNING
+            return True
 
     def resume(self):
         with self._lock:
@@ -291,6 +255,12 @@ class LoopState:
             req = self._restart_request
             self._restart_request = None
             return req
+
+    def has_pending_command(self) -> bool:
+        """Whether a stop, restart or pause is waiting for the loop thread's attention."""
+        with self._lock:
+            return (self._stop_event.is_set() or self._restart_request is not None
+                    or self._status == LoopStatus.PAUSED)
 
     # --- Error ---
 

@@ -19,14 +19,12 @@ class SimpleExprEval:
         ast.Sub: operator.sub,
         ast.Mult: operator.mul,
         ast.Div: operator.truediv,
+        ast.FloorDiv: operator.floordiv,
+        ast.Mod: operator.mod,
         ast.Pow: operator.pow,
         ast.BitAnd: operator.and_,
         ast.BitOr: operator.or_,
         ast.BitXor: operator.xor,
-
-        # boolean
-        ast.Or: operator.or_,
-        ast.And: operator.and_,
 
         # comparison
         ast.Eq: operator.eq,
@@ -35,9 +33,11 @@ class SimpleExprEval:
         ast.GtE: operator.ge,
         ast.Lt: operator.lt,
         ast.LtE: operator.le,
-        ast.In: operator.contains,
+        ast.In: lambda item, container: item in container,
+        ast.NotIn: lambda item, container: item not in container,
 
         # unary
+        ast.UAdd: operator.pos,
         ast.USub: operator.neg,
         ast.Not: operator.not_,
         ast.Invert: operator.inv,
@@ -127,7 +127,7 @@ class SimpleExprEval:
         return self._eval_expression(expr)
     
     def reset_locals(self):
-        self.local_vars = dict(self.init_locals_state)
+        self.local_vars = {**SimpleExprEval.DEFAULT_VARIABLES, **self.init_locals_state}
         
     def _eval_expression(self, expr: str) -> str:
         self.returned = False
@@ -215,7 +215,7 @@ class SimpleExprEval:
                 self.break_stack = self.break_stack[:-1]
                 return self._eval_recursive(result)
             case ast.Return:
-                result = self._eval_recur_(ast_node.value)
+                result = self._eval_recursive(ast_node.value)
                 self.returned = True
                 return result
             case ast.Break:
@@ -228,18 +228,22 @@ class SimpleExprEval:
                 op = SimpleExprEval.NODE_TO_OP[type(ast_node.op)]
                 return op(self._eval_recursive(ast_node.left), self._eval_recursive(ast_node.right))
             case ast.BoolOp:
-                op = SimpleExprEval.NODE_TO_OP[type(ast_node.op)]
-                assert len(ast_node.values) >= 2
-                result = op(self._eval_recursive(ast_node.values[0]), self._eval_recursive(ast_node.values[1]))
-                for i in range (len(ast_node.values) - 2):
-                    result = op(result, self._eval_recursive(ast_node.values[i + 2]))
+                # stops at the first value that decides the result, as Python does
+                stop_on = isinstance(ast_node.op, ast.Or)
+                for value_node in ast_node.values:
+                    result = self._eval_recursive(value_node)
+                    if bool(result) == stop_on:
+                        break
                 return result
             case ast.Compare:
-                match (op := SimpleExprEval.NODE_TO_OP[type(ast_node.ops[0])]):
-                    case operator.contains:
-                        return op(self._eval_recursive(ast_node.comparators[0]), self._eval_recursive(ast_node.left))
-                    case _:
-                        return op(self._eval_recursive(ast_node.left), self._eval_recursive(ast_node.comparators[0]))
+                # handles chains such as 0 < n < 10
+                left = self._eval_recursive(ast_node.left)
+                for op_node, right_node in zip(ast_node.ops, ast_node.comparators):
+                    right = self._eval_recursive(right_node)
+                    if not SimpleExprEval.NODE_TO_OP[type(op_node)](left, right):
+                        return False
+                    left = right
+                return True
             case ast.Call:
                 func_name = SimpleExprEval.get_function_name(ast_node.func)
                 if func_name in self.permitted_functions:
@@ -255,7 +259,7 @@ class SimpleExprEval:
             case ast.Assign:
                 # tuple not supported
                 assert len(ast_node.targets) == 1
-                value = self.eval_recur_(ast_node.value)
+                value = self._eval_recursive(ast_node.value)
                 target = ast_node.targets[0].id
                 self.loop_vars[target] = value
                 return None

@@ -45,8 +45,9 @@ class ImageStore(ABC):
         """Import an image from a filesystem path into the store."""
 
     @abstractmethod
-    def get_paths_for_animation(self) -> tuple[str, bool]:
+    def get_paths_for_animation(self, progress_callback=None) -> tuple[str, bool]:
         """Return (folder_path, needs_cleanup) with image files suitable for the animator.
+        progress_callback, if given, receives the fraction of images prepared so far.
         For filesystem, returns the output folder directly (needs_cleanup=False).
         For zip, extracts to a temp dir (needs_cleanup=True)."""
 
@@ -95,7 +96,7 @@ class FilesystemImageStore(ImageStore):
         if os.path.abspath(src_path) != os.path.abspath(dest):
             shutil.copy(src_path, dest)
 
-    def get_paths_for_animation(self) -> tuple[str, bool]:
+    def get_paths_for_animation(self, progress_callback=None) -> tuple[str, bool]:
         return (self._output_folder, False)
 
     def close(self) -> None:

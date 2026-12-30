@@ -1,3 +1,4 @@
+import pytest
 import json
 import os
 import threading
@@ -894,3 +895,27 @@ class TestOverrideSerdesIntegration:
         state4.init_pre_elaborated(sm4, output_file, {})
         assert state4.get_pre_elaborated(1).cfg == 42.0
         assert state4.get_pre_elaborated(0).canny == Canny(low_thresh=0.3, high_thresh=0.7, strength=1.0)
+
+
+@pytest.mark.parametrize('text', [
+    '{"all_settings":[{"prompt":"a } b","loop_iterations":2}],"version":1}',
+    '{"version": 1,\n "all_settings": [{"prompt": "x"}]}',
+    '{\n    // first\n    "all_settings": [\n        // "version": 9,\n        {"prompt": "http://x"}\n    ],\n    "version": 1\n    // last\n}\n',
+])
+def test_overrides_can_be_saved_whatever_the_formatting(text):
+    parse = lambda t: json.loads('\n'.join(l for l in t.split('\n') if not l.strip().startswith('//')))
+    comments = lambda t: [l.strip() for l in t.split('\n') if l.strip().startswith('//')]
+    original = parse(text)
+    changed = text
+    for frame in ({'3': {'cfg': 7}}, {'3': {'cfg': 8}, '4': {'prompt': '"}, {'}}):
+        changed = _remove_json_field(_remove_json_field(changed, 'frame_overrides'), 'formula_overrides')
+        changed = _inject_json_field(_inject_json_field(changed, 'formula_overrides', {'0': {'cfg': 'n'}}), 'frame_overrides', frame)
+        assert parse(changed) == {**original, 'formula_overrides': {'0': {'cfg': 'n'}}, 'frame_overrides': frame}
+        assert comments(changed) == comments(text)
+    # Removing them in either order leaves the original
+    for order in (('frame_overrides', 'formula_overrides'), ('formula_overrides', 'frame_overrides')):
+        restored = changed
+        for name in order:
+            restored = _remove_json_field(restored, name)
+        assert parse(restored) == original
+        assert comments(restored) == comments(text)
