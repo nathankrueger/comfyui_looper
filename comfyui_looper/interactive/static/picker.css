@@ -1,0 +1,77 @@
+/* The page for choosing a workflow. */
+main {
+    display: grid; gap: 32px 48px; align-items: start;
+    grid-template: "workflows image" auto "workflows resume" 1fr / minmax(0, 1fr) 300px;
+    max-width: 1180px; margin: 0 auto; padding: 32px 24px 64px;
+}
+#workflows { grid-area: workflows; }
+#start-image { grid-area: image; }
+#resume { grid-area: resume; }
+h1 { font-size: 22px; }
+h2 { font-size: 15px; margin-bottom: 10px; }
+.heading { display: flex; align-items: center; justify-content: space-between; }
+.buttons { display: flex; flex-wrap: wrap; gap: 6px; }
+
+/* Workflows */
+.source { color: var(--muted); font-size: 13px; font-weight: 600; margin-top: 22px; }
+.workflow { padding: 14px 0 16px; border-bottom: 1px solid var(--line); }
+.workflow-top { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; }
+.workflow-top .name { flex: 1 1 200px; min-width: 0; font-size: 16px; font-weight: 600; overflow-wrap: anywhere; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 10px; }
+.workflow-top .size { color: var(--muted); font-weight: 400; font-size: 13px; }
+.workflow .scenes { margin-top: 8px; }
+.workflow .scenes > * {
+    height: 24px; line-height: 24px; padding: 0 6px; font-size: 11px; color: var(--muted); background: var(--raised);
+    border-radius: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.workflow .problem { margin-top: 8px; font-size: 13px; color: var(--wait); overflow-wrap: anywhere; }
+.workflow .problem.error-msg { color: var(--bad); }
+
+/* Starting image */
+#chosen { color: var(--muted); margin-bottom: 10px; overflow-wrap: anywhere; }
+#chosen-img { display: block; width: 100%; border-radius: var(--radius); margin-bottom: 8px; }
+#img-message { margin-top: 8px; }
+#img-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 12px; max-height: 420px; overflow-y: auto; padding: 3px; }
+#img-grid button { padding: 0; min-height: 0; aspect-ratio: 1; overflow: hidden; }
+#img-grid img { display: block; width: 100%; height: 100%; object-fit: cover; }
+#img-grid button[aria-pressed=true] { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+/* Earlier runs */
+#resume-list { list-style: none; }
+#resume-list li { display: flex; align-items: center; gap: 4px; }
+#resume-list .run {
+    flex: 1; min-width: 0; display: flex; align-items: center; gap: 12px; text-align: left;
+    background: none; padding: 7px; font-weight: 400;
+}
+#resume-list .run:hover:not(:disabled) { background: var(--raised); }
+#resume-list img { width: 48px; height: 48px; border-radius: 6px; object-fit: cover; background: var(--raised); }
+#resume-list .run div { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+#resume-list .meta { color: var(--muted); font-size: 13px; }
+
+/* Editor */
+dialog {
+    margin: auto; width: min(1100px, calc(100vw - 32px)); height: calc(100dvh - 32px); max-width: none; max-height: none;
+    background: var(--panel); color: var(--text); border: 1px solid var(--line); border-radius: 12px; padding: 0;
+}
+dialog::backdrop { background: rgb(0 0 0 / 0.65); }
+dialog form { height: 100%; display: flex; flex-direction: column; }
+.editor-top, .editor-bottom { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; padding: 14px 18px; }
+.editor-top h2 { margin: 0; font-size: 16px; overflow-wrap: anywhere; }
+.editor-top label { color: var(--muted); display: flex; align-items: center; gap: 8px; }
+.editor-top .spacer { flex: 1; }
+.editor-body { flex: 1; min-height: 0; display: flex; background: var(--bg); font: var(--editor-size, 14px)/1.5 var(--mono); }
+#line-numbers { padding: 10px 10px 40px 14px; text-align: right; color: #7d7d86; white-space: pre; overflow: hidden; user-select: none; }
+#editor-text { flex: 1; min-width: 0; resize: none; border: 0; border-radius: 0; font: inherit; padding: 10px 10px 40px 4px; tab-size: 4; }
+#editor-message { flex: 1 1 240px; }
+
+@media (max-width: 860px) {
+    main { grid-template: "image" "workflows" "resume" / minmax(0, 1fr); padding: 20px 14px 48px; gap: 28px; }
+    #chosen-img { max-height: 40dvh; width: auto; max-width: 100%; }
+    #img-grid { grid-template-columns: repeat(auto-fill, minmax(90px, 1fr)); }
+}
+@media (max-width: 600px) {
+    dialog { width: 100vw; height: 100dvh; border: 0; border-radius: 0; }
+    .workflow .scenes b { display: none; }
+    .workflow .scenes > * { padding: 0; text-align: center; }
+    .text-size { display: none !important; }
+    input { font-size: 16px !important; } /* stops iOS zooming in on focus */
+}
