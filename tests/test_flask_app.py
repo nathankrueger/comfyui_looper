@@ -2,12 +2,16 @@ import io
 import json
 import os
 import time
+from types import SimpleNamespace
+
 import pytest
 from PIL import Image
 
 from interactive.loop_state import LoopState, LoopStatus
 from interactive.app_state import AppState
 from interactive.flask_app import create_app
+from supervisor.judge import JudgeConfig
+from supervisor.supervisor import Supervisor
 from utils.image_store import FilesystemImageStore, ZipImageStore
 from utils.json_spec import SettingsManager
 
@@ -15,7 +19,8 @@ from utils.json_spec import SettingsManager
 class _TestAppState:
     """Minimal AppState-like wrapper for tests that wraps a pre-existing LoopState."""
 
-    def __init__(self, loop_state: LoopState, image_store=None, json_name: str = 'test.json'):
+    def __init__(self, loop_state: LoopState, image_store=None, json_name: str = 'test.json', supervisor=None):
+        self._supervisor = supervisor
         self._loop_state = loop_state
         self._image_store = image_store
         self._json_name = json_name
@@ -37,6 +42,12 @@ class _TestAppState:
 
     def get_image_store(self):
         return self._image_store
+
+    def get_supervisor(self):
+        return self._supervisor
+
+    def get_judge_name(self):
+        return 'muse' if self._supervisor else None
 
     def start_loop(self, json_file, output_folder=None):
         raise NotImplementedError("Not used in tests")
@@ -228,6 +239,49 @@ def _post(client, url, **body):
     return resp.status_code, resp.get_json()
 
 
+class TestSupervisor:
+    @pytest.fixture
+    def client(self, app_with_overrides):
+        _, state = app_with_overrides
+        judge = SimpleNamespace(config=JudgeConfig(url='http://judge'), share=False, release=lambda for_good: None)
+        supervisor = Supervisor(state, None, judge)
+        app = create_app(_TestAppState(state, supervisor=supervisor))
+        with app.test_client() as client:
+            client.state = state
+            yield client
+
+    def test_can_be_turned_on_and_off(self, client):
+        shown = client.get('/api/status').get_json()['supervisor']
+        assert (shown['name'], shown['on'], shown['status'], shown['every']) == ('muse', False, 'off', 25)
+
+        code, shown = _post(client, '/api/supervisor', on=True, every=12, then='continue')
+        assert code == 200 and shown['on'] and (shown['every'], shown['tries'], shown['then']) == (12, 3, 'continue')
+        assert client.state.events.get()[-1].items() >= {'event': 'supervise', 'on': True, 'every': 12, 'by': 'person'}.items()
+
+        code, shown = _post(client, '/api/supervisor', on=False)
+        assert code == 200 and not shown['on'] and client.state.events.get()[-1]['on'] is False
+
+    @pytest.mark.parametrize('bad', [{'every': 1}, {'tries': 'many'}, {'then': 'stop'}])
+    def test_bad_options_change_nothing(self, client, bad):
+        code, answer = _post(client, '/api/supervisor', on=True, **bad)
+        assert code == 400 and next(iter(bad)) in answer['error']
+        assert not client.get('/api/status').get_json()['supervisor']['on']
+
+    def test_a_change_by_a_person_makes_it_stand_by(self, client):
+        _post(client, '/api/supervisor', on=True)
+        _post(client, '/api/override/scene', iteration=2, overrides={'cfg': 5})
+        assert client.get('/api/status').get_json()['supervisor']['status'] == 'standing_by'
+        _post(client, '/api/supervisor', on=True)
+        assert client.get('/api/status').get_json()['supervisor']['status'] == 'watching'
+
+    def test_without_a_judge(self, app_with_overrides):
+        app, _ = app_with_overrides
+        with app.test_client() as client:
+            assert client.get('/api/status').get_json()['supervisor'] is None
+            assert client.get('/api/app-status').get_json()['supervisor'] is None
+            assert _post(client, '/api/supervisor', on=True)[0] == 503
+
+
 @pytest.mark.filterwarnings("ignore")
 class TestOverrideValidation:
     """Mistakes must be reported when they are made, not when the frame is generated."""
@@ -272,6 +326,24 @@ class TestOverrideValidation:
             assert _post(client, '/api/override/frame', iteration=4, overrides={'denoise_amt': '0.1*n'})[0] == 200
         assert state.begin_frame(4).denoise_amt == 0.4
         assert state.begin_frame(5).denoise_amt == 0.5
+
+    def test_a_morph_is_for_the_rest_of_a_scene(self, app_with_overrides):
+        app, state = app_with_overrides
+        client = app.test_client()
+        change = {'iteration': 1, 'overrides': {'morph': 3}}
+        refused = client.post('/api/override/frame', json=change)
+        assert refused.status_code == 400 and 'morph' in refused.get_json()['error']
+        assert client.post('/api/override/scene', json=change).status_code == 200
+        assert client.get('/api/settings/3').get_json()['morph'] == {'step': 2, 'length': 3}
+        assert client.get('/api/settings/1').get_json()['morph'] is None
+
+    def test_a_run_starts_with_the_morph_that_was_asked_for(self, app_with_overrides, monkeypatch, tmp_path):
+        app, _ = app_with_overrides
+        asked = {}
+        monkeypatch.setattr(_TestAppState, 'is_loop_running', lambda self: False)
+        monkeypatch.setattr(_TestAppState, 'start_loop', lambda self, *args, **options: asked.update(options) or {})
+        app.test_client().post('/api/start', json={'json_file': 'w.json', 'morph': 8})
+        assert asked['morph'] == 8
 
     def test_iteration_out_of_range(self, app_with_overrides):
         app, state = app_with_overrides

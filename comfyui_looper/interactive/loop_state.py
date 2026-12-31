@@ -10,8 +10,9 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Iterable, Optional
 
+from image_processing.morph import MAX_MORPH, MorphStep
 from utils.event_log import EventLog
-from utils.json_spec import LoopSettings, SettingsManager, serialize_override_value
+from utils.json_spec import LoopSettings, SettingsManager, normalize_overrides, serialize_override_value
 
 
 def _serialize_fields(overrides: dict[str, Any]) -> dict[str, Any]:
@@ -56,7 +57,7 @@ def _remove_json_field(text: str, field_name: str) -> str:
     return text[:start] + text[end:]
 
 
-def _inject_json_field(text: str, field_name: str, value: dict) -> str:
+def _inject_json_field(text: str, field_name: str, value: Any) -> str:
     """Add a top-level field after the last one, preserving comments."""
     plain, fields, closing = _find_json_fields(text)
     last = len(plain[:closing].rstrip())
@@ -79,11 +80,22 @@ def _write_workflow_with_overrides(input_path: str, output_path: str, overrides:
     for name, value in overrides.items():
         if value:
             text = _inject_json_field(text, name, value)
-    # Replace the file in one step, so that a crash cannot leave half of it
-    temp_path = output_path + '.tmp'
+    _replace_file(output_path, text)
+
+
+def set_workflow_field(path: str, name: str, value: Any):
+    """Set a top-level field of a workflow file, preserving comments."""
+    with open(path, 'r', encoding='utf-8') as f:
+        text = f.read()
+    _replace_file(path, _inject_json_field(_remove_json_field(text, name), name, value))
+
+
+def _replace_file(path: str, text: str):
+    """Write a file in one step, so that a crash cannot leave half of it."""
+    temp_path = path + '.tmp'
     with open(temp_path, 'w', encoding='utf-8') as f:
         f.write(text)
-    os.replace(temp_path, output_path)
+    os.replace(temp_path, path)
 
 
 @dataclass
@@ -91,6 +103,7 @@ class RestartRequest:
     image: int                          # the first image to make again
     details: dict[str, Any]             # who asked, why, and what was changed, for the event log
     overrides_before: dict[str, dict]   # what was in force for the images about to be replaced
+    restore_take: Optional[int] = None  # bring back the images of this take instead of making new ones
 
 
 class LoopStatus(Enum):
@@ -136,6 +149,7 @@ class LoopState:
         self._scene_overrides: dict[int, dict[str, Any]] = {}
         self._json_file: Optional[str] = None
         self._persist_lock = threading.Lock()
+        self._revision = 0      # see get_revision()
 
         # The image being made, and whether something has happened that makes it out of date
         self._frame_in_progress: Optional[int] = None
@@ -236,26 +250,64 @@ class LoopState:
 
     # --- Restart ---
 
+    def get_revision(self) -> int:
+        """
+        Goes up whenever settings are changed or images are made again. Whoever read the run at
+        one revision can pass it along with a command, which is then refused if someone else has
+        stepped in since.
+        """
+        with self._lock:
+            return self._revision
+
     def request_restart(self, from_image_index: int, frame_overrides: Optional[dict[str, Any]] = None,
-                        scene_overrides: Optional[dict[str, Any]] = None, **who):
+                        scene_overrides: Optional[dict[str, Any]] = None,
+                        instead_of: Optional[dict[str, dict]] = None, if_revision: Optional[int] = None, **who) -> bool:
         """
         Make images again from this one on, optionally with changes to that image or to the rest
         of its scene. The changes and the restart take effect together, whatever the loop is doing.
+        `instead_of` first puts all changes back to what get_overrides() returned earlier.
+        Returns False, with nothing changed, if the run is no longer at `if_revision`.
         """
         frame_overrides, scene_overrides = frame_overrides or {}, scene_overrides or {}
         with self._lock:
+            if if_revision not in (None, self._revision):
+                return False
             before = self._restart_request.overrides_before if self._restart_request else self._serialize_overrides()
+            if instead_of is not None:
+                self._replace_overrides(instead_of)
             self._apply_overrides(from_image_index - 1, frame_overrides, scene_overrides)
-            self._restart_request = RestartRequest(from_image_index, {
+            self._submit_restart(RestartRequest(from_image_index, {
                 'set': _serialize_fields(frame_overrides), 'set_scene': _serialize_fields(scene_overrides), **who,
-            }, before)
-            # Move out of PAUSED so the loop thread proceeds after waking.
-            if self._status == LoopStatus.PAUSED:
-                self._status = LoopStatus.RUNNING
+            }, before))
+        if frame_overrides or scene_overrides or instead_of is not None:
+            self.persist_overrides()
+        return True
+
+    def request_restore(self, take: int, if_revision: Optional[int] = None, **who) -> bool:
+        """
+        Bring back the images of a take, and the changes that were in force for them. The images
+        they replace become a take themselves. Raises OSError or ValueError if the take cannot be
+        read, and returns False as request_restart() does.
+        """
+        with open(os.path.join(self._output_folder, 'takes', f'{take:03}', 'take.json'), 'r', encoding='utf-8') as f:
+            note = json.load(f)
+        with self._lock:
+            if if_revision not in (None, self._revision) or self._restart_request is not None:
+                return False
+            before = self._serialize_overrides()
+            self._replace_overrides(note)
+            self._submit_restart(RestartRequest(note['first_image'], who, before, restore_take=take))
+        self.persist_overrides()
+        return True
+
+    def _submit_restart(self, request: RestartRequest):
+        self._restart_request = request
+        self._revision += 1
+        # Move out of PAUSED so the loop thread proceeds after waking.
+        if self._status == LoopStatus.PAUSED:
+            self._status = LoopStatus.RUNNING
         # Unblock the pause event so the loop thread can pick up the request.
         self._pause_event.set()
-        if frame_overrides or scene_overrides:
-            self.persist_overrides()
 
     def get_and_clear_restart_request(self) -> Optional[RestartRequest]:
         with self._lock:
@@ -424,7 +476,23 @@ class LoopState:
                     self._scene_overrides[start].pop(name, None)
             self._scene_overrides.setdefault(iter, {}).update(scene_overrides)
         if frame_overrides or scene_overrides:
+            self._revision += 1
             self._elaborate(range(iter, self._scene_end(iter) if scene_overrides else iter + 1))
+
+    def get_overrides(self) -> dict[str, dict]:
+        """Every change in force, as saved in the workflow file."""
+        with self._lock:
+            return self._serialize_overrides()
+
+    def _replace_overrides(self, saved: dict[str, dict]):
+        """Put all changes back to what they were, given what get_overrides() returned then."""
+        affected = self._overridden_iterations()
+        self._scene_overrides, self._frame_overrides = (
+            normalize_overrides(saved.get(name) or {}) for name in ('scene_overrides', 'frame_overrides'))
+        self._elaborate(sorted(affected | self._overridden_iterations()))
+
+    def _overridden_iterations(self) -> set[int]:
+        return set(self._frame_overrides).union(*(range(i, self._scene_end(i)) for i in self._scene_overrides))
 
     def apply_frame_override(self, iter: int, overrides: dict[str, Any]):
         """Change the settings of one image."""
@@ -441,6 +509,7 @@ class LoopState:
         with self._lock:
             removed = self._frame_overrides.pop(iter, None)
             if removed:
+                self._revision += 1
                 self._elaborate([iter])
             return bool(removed)
 
@@ -449,15 +518,15 @@ class LoopState:
         with self._lock:
             removed = self._scene_overrides.pop(iter, None)
             if removed:
+                self._revision += 1
                 self._elaborate(range(iter, self._scene_end(iter)))
             return bool(removed)
 
     def reset_all_overrides(self):
         """Take back every change."""
         with self._lock:
-            self._frame_overrides = {}
-            self._scene_overrides = {}
-            self._elaborate(range(self._settings_manager.get_total_iterations()))
+            self._revision += 1
+            self._replace_overrides({})
 
     def get_overridden_frames(self) -> dict[int, list[str]]:
         """Return {iteration: [field_names]} for changes to single images."""
@@ -468,6 +537,80 @@ class LoopState:
         """Return {first iteration: [field_names]} for changes to the rest of a scene."""
         with self._lock:
             return {i: list(changes) for i, changes in self._scene_overrides.items() if changes}
+
+    def find_setting(self, name: str, iter: int) -> Any:
+        """A setting as written, expressions and all, with any change to the scene."""
+        with self._lock:
+            changes = self._scene_overrides_at(iter)
+            return deepcopy(changes[name] if name in changes else self._settings_manager.find_setting(name, iter))
+
+    def get_written_setting(self, name: str, iter: int) -> Any:
+        """A setting as the workflow has it, without any changes."""
+        with self._lock:
+            return deepcopy(self._settings_manager.find_setting(name, iter))
+
+    def get_scene_range(self, iter: int) -> tuple[int, int]:
+        """The first and last image of the scene that this iteration is in."""
+        with self._lock:
+            return self._settings_manager.get_loopsettings_for_iter(iter)[1].offset + 1, self._scene_end(iter)
+
+    def get_morph(self, iter: int) -> Optional[MorphStep]:
+        """Where an iteration is on the way from one scene to the next, or None if it is not in a morph."""
+        with self._lock:
+            for start in range(iter, max(-1, iter - MAX_MORPH), -1):
+                length = self._morph_from(start)
+                if length is not None:
+                    break
+            else:
+                return None
+            # The next one may begin before this one is through
+            end = min(start + length, self._total_iterations)
+            end = next((i for i in range(start + 1, end) if self._morph_from(i) is not None), end)
+            if iter >= end or end - start < 2:
+                return None
+            return MorphStep(start, iter - start + 1, end - start)
+
+    def get_picture_start(self, iter: int) -> int:
+        """The iteration at which the picture that this one shows began: with its prompt, or with a morph."""
+        with self._lock:
+            return next((i for i in range(iter, 0, -1) if self._morph_from(i) is not None), 0)
+
+    def get_given_picture(self, start: int) -> Optional[str]:
+        """The picture that the workflow gives for the scene starting here, unless the scene was changed to show something else."""
+        with self._lock:
+            changes = self._scene_overrides_at(start)
+            if 'picture' in changes or 'prompt' in changes:
+                return changes.get('picture')
+            return self._settings_manager.get_loopsettings_for_iter(start)[1].picture
+
+    def _morph_from(self, iter: int) -> Optional[int]:
+        """
+        The length of the morph that begins at an iteration, or None if none does. One begins with
+        every new prompt, whether from the workflow or from a change, and where a change asks for it.
+        """
+        asked_for = self._scene_overrides.get(iter, {}).get('morph')
+        if iter == 0:
+            # The very first image has nothing to come from, unless someone wants another start
+            return asked_for if not self._no_input_image else None
+        if asked_for is None and self._prompt_at(iter) == self._prompt_at(iter - 1):
+            return None
+        return self._morph_length_at(iter)
+
+    def _morph_length_at(self, iter: int) -> int:
+        """How long a morph into this scene takes: what a change says, else the scene, else the workflow."""
+        for value in (self._scene_overrides_at(iter).get('morph'), self._settings_manager.get_loopsettings_for_iter(iter)[1].morph):
+            if value is not None:
+                return value
+        return self._settings_manager.workflow.morph or 0
+
+    def get_morph_length(self, iter: int) -> int:
+        with self._lock:
+            return self._morph_length_at(iter)
+
+    def _prompt_at(self, iter: int) -> Optional[str]:
+        """The prompt of the scene. One that was set for a single image does not count."""
+        changes = self._scene_overrides_at(iter)
+        return changes['prompt'] if 'prompt' in changes else self._settings_manager.find_setting('prompt', iter)
 
     def get_raw_settings(self, iter: int) -> dict[str, Any]:
         """The settings of a scene as written, before inheritance and expressions, with any changes to it."""
@@ -503,6 +646,11 @@ class LoopState:
             self._frame_in_progress = iter
             self._frame_outdated = False
             self._paused_during_frame = False
+            return deepcopy(self._pre_elaborated[iter])
+
+    def get_frame_settings(self, iter: int) -> LoopSettings:
+        """A copy of the settings of an image."""
+        with self._lock:
             return deepcopy(self._pre_elaborated[iter])
 
     def end_frame(self, keep_if_paused: bool) -> bool:

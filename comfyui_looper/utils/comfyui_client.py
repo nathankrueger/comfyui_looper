@@ -43,6 +43,19 @@ class ComfyUIClient:
         except requests.ConnectionError:
             raise ConnectionError(f"Cannot connect to ComfyUI server at {self.server_url}")
 
+    def get_free_vram(self) -> int:
+        """Free memory on the graphics card in bytes, whoever is using the rest."""
+        resp = requests.get(f"{self.server_url}/system_stats", timeout=10)
+        resp.raise_for_status()
+        return max((device["vram_free"] for device in resp.json()["devices"]), default=0)
+
+    def unload_models(self):
+        """
+        Ask ComfyUI to move its models from the card to system RAM. It answers before it has done
+        so. Asking for free_memory as well would make it read them from disk again next time.
+        """
+        requests.post(f"{self.server_url}/free", json={"unload_models": True}, timeout=10).raise_for_status()
+
     def upload_image(self, local_path: str, filename: str = None) -> str:
         """Upload an image to ComfyUI's input folder. Returns the server-side filename.
 
@@ -146,7 +159,8 @@ class ComfyUIClient:
             data = response.json()
             details = [
                 f"{node['class_type']}: {err['message']} ({err['details']})"
-                for node in data.get("node_errors", {}).values() for err in node["errors"]
+                # an empty list, not a dict, if the workflow as a whole was refused
+                for node in (data.get("node_errors") or {}).values() for err in node["errors"]
             ]
             return "; ".join(details) or data["error"]["message"]
         except (ValueError, KeyError, TypeError, AttributeError):

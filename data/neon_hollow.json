@@ -1,0 +1,55 @@
+{
+    // Neon Hollow: a town at night and the characters who live there. Written along the lines of the
+    // BKM (.claude/skills/workflow-json/BKM.md): subject first and weighted, a slow zoom, hold at 0.25.
+    // Tune it on your machine with: python comfyui_looper/main.py -I -j data/neon_hollow.json --rehearse
+    "version": 1,
+    "morph": 8,
+    "all_settings": [
+        {
+            "loop_iterations": 60,
+            "goal": "Juno, a fox with teal fur and big headphones, in a graffiti alley",
+            "checkpoint": "sdXL_v10VAEFix.safetensors",
+            "prompt": "(fox with teal fur:1.4) character, (big pink headphones:1.2), raincoat, holding a spray can, alley full of glowing neon signs and colorful graffiti, psychedelic cartoon, bold ink outlines, vivid neon colors, intricate patterns, highly detailed",
+            "neg_prompt": "(orange fur:1.4), red fur, dark, black background, text, watermark, logo, blurry, flat color, plain background, black border, frame",
+            "denoise_steps": 25,
+            "denoise_amt": 0.55,
+            "cfg": 7,
+            "hold": 0.25,
+            "loras": [
+                {"lora_path": "SDXL-PsyAI-v4.safetensors", "lora_strength": 0.6},
+                {"lora_path": "detailer_v5.safetensors", "lora_strength": 0.8}
+            ],
+            "transforms": [
+                {"name": "zoom_in", "zoom_amt": 0.03}
+            ]
+        },
+        {
+            "loop_iterations": 60,
+            "goal": "Madame Coralline, a coral pink octopus who sings opera on a theater stage",
+            "neg_prompt": "human, woman, text, watermark, logo, blurry, flat color, plain background, black border, frame",
+            "prompt": "(coral pink octopus:1.3) character, opera singer, midnight blue gown, singing, theater stage, red curtains, spotlights, psychedelic cartoon, bold ink outlines, vivid neon colors, intricate patterns, highly detailed",
+            "transforms": [
+                {"name": "spiral", "strength": "0.12*sin(0.2*(n-offset))"},
+                {"name": "zoom_in", "zoom_amt": 0.02}
+            ]
+        },
+        {
+            "loop_iterations": 60,
+            "goal": "Otis, a green frog in a plaid jacket playing a golden saxophone in a jazz club",
+            "prompt": "(green frog:1.3) character, plaid jacket, playing a golden saxophone, smoky jazz club, glowing music notes, psychedelic cartoon, bold ink outlines, vivid neon colors, intricate patterns, highly detailed",
+            "transforms": [
+                {"name": "rotate", "angle": "1.5*sin(0.25*(n-offset))"},
+                {"name": "zoom_in", "zoom_amt": 0.02}
+            ]
+        },
+        {
+            "loop_iterations": 60,
+            "goal": "Bolo, a purple walrus magician with a top hat, among glowing planets",
+            "prompt": "(purple walrus:1.3) character, magician, big tusks, silver top hat, starry cape, surrounded by glowing planets, circus lights, psychedelic cartoon, bold ink outlines, vivid neon colors, intricate patterns, highly detailed",
+            "transforms": [
+                {"name": "spiral", "strength": 0.08},
+                {"name": "zoom_in", "zoom_amt": 0.03}
+            ]
+        }
+    ]
+}

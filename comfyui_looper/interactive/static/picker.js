@@ -43,6 +43,17 @@ async function loadWorkflows() {
     if (!workflows.length) list.replaceChildren(el('div', { className: 'empty' }, 'No workflows yet.'));
 }
 
+let hasDirector = false;    // whether a vision model is set up to watch and tune runs
+
+function start(w, rehearse = false) {
+    launch('/api/start', {
+        rehearse,
+        json_file: w.path, input_img: startImage || '',
+        ...((rehearse || $('supervise').checked) && { supervise: {} }),
+        ...(w.morph == null && { morph: Number($('morph').value) }),    // a workflow that says it itself knows best
+    });
+}
+
 function drawWorkflow(w) {
     const button = (label, onclick, className = 'small quiet') => el('button', { className, onclick }, label);
     const mine = w.source === 'user';
@@ -54,8 +65,10 @@ function drawWorkflow(w) {
                 mine ? button('Delete', () => deleteWorkflow(w), 'small quiet danger') : null,
                 mine ? button('Edit', () => editWorkflow(w)) : null,
                 button('Clone', () => cloneWorkflow(w)),
+                hasDirector && !w.error ? el('button', { className: 'small', onclick: () => start(w, true),
+                    title: `Plays every scene in short. The ${AI_NAME} tunes each one and saves the result as a new workflow, ready for the long run.` }, 'Rehearse') : null,
                 el('button', { className: 'small primary', disabled: !!w.error,
-                    onclick: () => launch('/api/start', { json_file: w.path, input_img: startImage || '' }) }, 'Start'))),
+                    onclick: () => start(w) }, 'Start'))),
         w.scenes.length > 1 ? el('div', { className: 'scenes' }, ...w.scenes.map((s, i) =>
             el('div', { style: `flex-grow:${s.length}`, title: `Scene ${i + 1}: ${s.title}, ${plural(s.length, 'image')}` },
                 String(i + 1), el('b', { style: 'font-weight:400' }, ' ' + s.title)))) : null,
@@ -119,6 +132,7 @@ const STARTER = `{
             "denoise_steps": 30,
             "denoise_amt": 0.55,
             "cfg": 7,
+            "hold": 0.25,
             "transforms": [
                 {"name": "zoom_in", "zoom_amt": 0.03}
             ]
@@ -278,9 +292,29 @@ async function deleteRun(run) {
     loadRuns();
 }
 
+// Offer supervision if there is someone to do it, and remember the choice.
+async function setupSupervise() {
+    let name;
+    try { name = (await api('/api/app-status')).supervisor; } catch (e) { /* the page works without it */ }
+    if (!name) return;
+    hasDirector = true;
+    const box = $('supervise');
+    box.checked = localStorage.getItem('supervise') !== 'no';
+    box.onchange = () => localStorage.setItem('supervise', box.checked ? 'yes' : 'no');
+    $('supervise-row').lastElementChild.textContent = `Let the ${AI_NAME} watch and fix scenes that go wrong`;
+    $('supervise-row').hidden = false;
+}
+
+function setupMorph() {
+    const input = $('morph');
+    input.value = localStorage.getItem('morph') ?? input.value;
+    input.onchange = () => localStorage.setItem('morph', input.value);
+}
+
 setupEditor();
+setupMorph();
 setupImages();
-loadWorkflows();
+setupSupervise().finally(loadWorkflows);     // the list offers rehearsals if there is someone to hold them
 loadRuns();
 
 // If a run is started somewhere else, go to it.

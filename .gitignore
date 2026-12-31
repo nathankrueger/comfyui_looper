@@ -5,3 +5,4 @@ __pycache__
 .venv
 data/user
 data/img/user
+supervisor.json

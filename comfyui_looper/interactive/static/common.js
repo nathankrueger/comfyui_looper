@@ -1,5 +1,7 @@
 // Helpers shared by both pages.
 
+const AI_NAME = 'AI Director';     // what the vision model that watches runs is called on the pages
+
 const $ = id => document.getElementById(id);
 
 // Build an element. Children that are strings become text, never HTML.

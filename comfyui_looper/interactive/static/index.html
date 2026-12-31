@@ -43,7 +43,18 @@
                 <div id="no-image" class="empty">The first image will appear here.</div>
             </div>
 
+            <div id="watcher" hidden>
+                <span class="dot"></span>
+                <button id="watcher-text" class="link"></button>
+                <button id="btn-watcher" class="small"></button>
+            </div>
+
             <div id="timeline" tabindex="0" role="slider" aria-label="Image" aria-valuemin="0">
+                <div id="timeline-scores" hidden>
+                    <svg preserveAspectRatio="none" aria-hidden="true"></svg>
+                    <div class="points"></div>
+                    <div class="caption">Goal score, 0 to 10</div>
+                </div>
                 <div id="timeline-scenes" class="scenes"></div>
                 <div id="timeline-marks"></div>
                 <div id="playhead"></div>
@@ -85,6 +96,7 @@
                 <button role="tab" data-tab="view" aria-selected="true">Settings</button>
                 <button role="tab" data-tab="override" aria-selected="false">Change</button>
                 <button role="tab" data-tab="history" aria-selected="false">History</button>
+                <button role="tab" data-tab="watcher" aria-selected="false" hidden></button>
             </div>
 
             <div id="tab-view" class="tab-content" role="tabpanel">
@@ -116,6 +128,25 @@
 
             <div id="tab-history" class="tab-content" role="tabpanel" hidden>
                 <ol id="history"></ol>
+            </div>
+
+            <div id="tab-watcher" class="tab-content" role="tabpanel" hidden>
+                <p id="watcher-about"></p>
+                <form id="watcher-form">
+                    <label for="watcher-every">Check every</label>
+                    <span class="unit"><input type="number" id="watcher-every" min="3" max="1000" required> images</span>
+                    <label for="watcher-tries">Tries per scene</label>
+                    <span class="unit"><input type="number" id="watcher-tries" min="1" max="10" required></span>
+                    <label for="watcher-then">If none helps</label>
+                    <select id="watcher-then">
+                        <option value="pause">Pause and wait for me</option>
+                        <option value="continue">Keep the best try and go on</option>
+                    </select>
+                    <button id="btn-watcher-save" class="primary"></button>
+                </form>
+                <div id="watcher-message" role="status"></div>
+                <h2>Checks</h2>
+                <ol id="checks"></ol>
             </div>
         </aside>
     </main>

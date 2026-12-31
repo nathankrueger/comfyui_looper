@@ -33,7 +33,6 @@ def build_sdxl_workflow(input_image_name: str, settings: LoopSettings, defaults:
     g = _NodeGraph()
 
     checkpoint = settings.checkpoint or defaults.get("checkpoint")
-    prompt = settings.prompt or ""
     neg_prompt = settings.neg_prompt or defaults.get("neg_prompt", "")
     steps = settings.denoise_steps or defaults.get("denoise_steps", 20)
     denoise = max(0.0, min(1.0, round(settings.denoise_amt, 2))) if settings.denoise_amt is not None else 0.5
@@ -61,33 +60,20 @@ def build_sdxl_workflow(input_image_name: str, settings: LoopSettings, defaults:
         model_ref = g.ref(lora_id, 0)
         clip_ref = g.ref(lora_id, 1)
 
-    # SDXL CLIP encode (positive)
-    pos_id = g.add("CLIPTextEncodeSDXL", {
+    # Text conditioning
+    encode = lambda text: g.ref(g.add("CLIPTextEncodeSDXL", {
         "width": 1024,
         "height": 1024,
         "crop_w": 0,
         "crop_h": 0,
         "target_width": 1024,
         "target_height": 1024,
-        "text_g": prompt,
-        "text_l": prompt,
+        "text_g": text,
+        "text_l": text,
         "clip": clip_ref,
-    })
-    pos_ref = g.ref(pos_id)
-
-    # SDXL CLIP encode (negative)
-    neg_id = g.add("CLIPTextEncodeSDXL", {
-        "width": 1024,
-        "height": 1024,
-        "crop_w": 0,
-        "crop_h": 0,
-        "target_width": 1024,
-        "target_height": 1024,
-        "text_g": neg_prompt,
-        "text_l": neg_prompt,
-        "clip": clip_ref,
-    })
-    neg_ref = g.ref(neg_id)
+    }))
+    pos_ref = encode(settings.prompt or "")
+    neg_ref = encode(neg_prompt)
 
     # ConDeltas
     for cd in con_deltas:
@@ -160,7 +146,6 @@ def build_flux1d_workflow(input_image_name: str, settings: LoopSettings, default
     checkpoint = settings.checkpoint
     clip = settings.clip if settings.clip != EMPTY_LIST else None
     clip = clip or defaults.get("clip", ["t5xxl_fp8_e4m3fn.safetensors", "clip_l.safetensors"])
-    prompt = settings.prompt or ""
     steps = settings.denoise_steps or defaults.get("denoise_steps", 20)
     denoise = max(0.0, min(1.0, round(settings.denoise_amt, 2))) if settings.denoise_amt is not None else 0.5
     seed = settings.seed
@@ -195,8 +180,8 @@ def build_flux1d_workflow(input_image_name: str, settings: LoopSettings, default
         clip_ref = g.ref(lora_id, 1)
 
     # Text conditioning
-    text_id = g.add("CLIPTextEncode", {"text": prompt, "clip": clip_ref})
-    guidance_id = g.add("FluxGuidance", {"guidance": 3.5, "conditioning": g.ref(text_id)})
+    text_ref = g.ref(g.add("CLIPTextEncode", {"text": settings.prompt or "", "clip": clip_ref}))
+    guidance_id = g.add("FluxGuidance", {"guidance": 3.5, "conditioning": text_ref})
     guider_id = g.add("BasicGuider", {"model": model_ref, "conditioning": g.ref(guidance_id)})
 
     # Load input image + VAE encode
@@ -236,7 +221,6 @@ def build_sd3p5_workflow(input_image_name: str, settings: LoopSettings, defaults
     checkpoint = settings.checkpoint or defaults.get("checkpoint")
     clip = settings.clip if settings.clip != EMPTY_LIST else None
     clip = clip or defaults.get("clip", ["t5xxl_fp8_e4m3fn.safetensors", "clip_g.safetensors"])
-    prompt = settings.prompt or ""
     neg_prompt = settings.neg_prompt or defaults.get("neg_prompt", "")
     steps = settings.denoise_steps or defaults.get("denoise_steps", 20)
     denoise = max(0.0, min(1.0, round(settings.denoise_amt, 2))) if settings.denoise_amt is not None else 0.5
@@ -270,8 +254,9 @@ def build_sd3p5_workflow(input_image_name: str, settings: LoopSettings, defaults
         clip_ref = g.ref(lora_id, 1)
 
     # Text conditioning
-    pos_id = g.add("CLIPTextEncode", {"text": prompt, "clip": clip_ref})
-    neg_id = g.add("CLIPTextEncode", {"text": neg_prompt, "clip": clip_ref})
+    encode = lambda text: g.ref(g.add("CLIPTextEncode", {"text": text, "clip": clip_ref}))
+    pos_ref = encode(settings.prompt or "")
+    neg_ref = encode(neg_prompt)
 
     # Load input image + VAE encode
     load_id = g.add("LoadImage", {"image": input_image_name})
@@ -286,8 +271,8 @@ def build_sd3p5_workflow(input_image_name: str, settings: LoopSettings, defaults
         "scheduler": "beta",
         "denoise": denoise,
         "model": model_ref,
-        "positive": g.ref(pos_id),
-        "negative": g.ref(neg_id),
+        "positive": pos_ref,
+        "negative": neg_ref,
         "latent_image": g.ref(encode_id),
     })
 

@@ -87,6 +87,7 @@ def create_app(app_state: AppState) -> Flask:
             'loop_running': app_state.is_loop_running(),
             'json_file': app_state.get_current_json_name(),
             'output_folder': app_state.get_current_output_folder(),
+            'supervisor': app_state.get_judge_name(),
         })
 
     # --- Workflow management ---
@@ -106,13 +107,14 @@ def create_app(app_state: AppState) -> Flask:
                 full_path = os.path.join(directory, f)
                 if not os.path.isfile(full_path):
                     continue
-                total, scenes, problems, error = None, [], [], None
+                total, scenes, problems, morph, error = None, [], [], None, None
                 try:
                     sm = SettingsManager(full_path, {})
                     sm.validate()
                     total = sm.get_total_iterations()
                     scenes = _describe_scenes(sm)
                     problems = sm.get_warnings()
+                    morph = sm.workflow.morph
                 except Exception as e:
                     error = str(e) or type(e).__name__
                 workflows.append({
@@ -121,6 +123,7 @@ def create_app(app_state: AppState) -> Flask:
                     'total_iterations': total,
                     'scenes': scenes,
                     'warnings': problems,
+                    'morph': morph,
                     'error': error,
                     'source': source_label,
                 })
@@ -144,7 +147,9 @@ def create_app(app_state: AppState) -> Flask:
             if not _is_within(input_img, os.path.join(_get_data_dir(), 'img')) or not os.path.isfile(input_img):
                 return jsonify({'error': 'Invalid input image path'}), 400
         try:
-            result = app_state.start_loop(json_file, output_folder, input_img=input_img)
+            result = app_state.start_loop(json_file, output_folder, input_img=input_img,
+                                          supervise=data.get('supervise'), morph=data.get('morph'),
+                                          rehearse=bool(data.get('rehearse')))
             return jsonify(result)
         except Exception as e:
             msg = str(e) or f"{type(e).__name__} (no details)"
@@ -425,6 +430,7 @@ def create_app(app_state: AppState) -> Flask:
                 'json_name': None,
                 'has_input_image': True,
             })
+        supervisor = app_state.get_supervisor()
         return jsonify({
             'status': state.get_status().value,
             'current_iteration': state.get_current_iteration(),
@@ -435,7 +441,25 @@ def create_app(app_state: AppState) -> Flask:
             'json_name': app_state.get_current_json_name(),
             'has_input_image': state.has_input_image(),
             'event_count': len(state.events),
+            'supervisor': supervisor.describe() if supervisor else None,
         })
+
+    @app.route('/api/supervisor', methods=['POST'])
+    def api_supervisor():
+        """Let the supervisor take over, or stop it: `on`, and optionally `every`, `tries` and `then`."""
+        supervisor = app_state.get_supervisor()
+        if supervisor is None:
+            return jsonify({'error': 'Nobody is set up to supervise. See supervisor.example.json.'}), 503
+        data = request.get_json()
+        if data.get('on'):
+            try:
+                options = supervisor.with_defaults({k: data[k] for k in ('every', 'tries', 'then') if k in data})
+            except ValueError as e:
+                return jsonify({'error': str(e)}), 400
+            supervisor.start(options, **_who())
+        else:
+            supervisor.stop(**_who())
+        return jsonify(supervisor.describe())
 
     @app.route('/api/events')
     def api_events():
@@ -497,7 +521,8 @@ def create_app(app_state: AppState) -> Flask:
         iteration = index - 1
         settings_json = state.get_settings(iteration)
         if settings_json is not None:
-            return jsonify({'settings': settings_json})
+            morph = state.get_morph(iteration)
+            return jsonify({'settings': settings_json, 'morph': morph and {'step': morph.step, 'length': morph.length}})
         else:
             return jsonify({'error': f'Settings for image {index} not available'}), 404
 
@@ -695,8 +720,8 @@ def create_app(app_state: AppState) -> Flask:
     # --- Settings overrides ---
 
     OVERRIDE_ALLOWED_FIELDS = {
-        'prompt', 'neg_prompt', 'denoise_amt', 'denoise_steps', 'cfg', 'seed',
-        'checkpoint', 'loras', 'transforms', 'canny', 'con_deltas',
+        'prompt', 'neg_prompt', 'denoise_amt', 'denoise_steps', 'cfg', 'hold', 'seed',
+        'checkpoint', 'loras', 'transforms', 'canny', 'con_deltas', 'morph',
     }
 
     def _serialize_setting_val(val):
@@ -714,6 +739,8 @@ def create_app(app_state: AppState) -> Flask:
         for key in raw:
             if key not in OVERRIDE_ALLOWED_FIELDS:
                 raise OverrideError(f'Field {key} not allowed')
+        if 'morph' in raw and not for_section:
+            raise OverrideError('morph: only makes sense for the rest of a scene, not for one image')
         return parse_overrides(state.get_settings_manager(), iteration, raw, for_section=for_section)
 
     @app.errorhandler(OverrideError)

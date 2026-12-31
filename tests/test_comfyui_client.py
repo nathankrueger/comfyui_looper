@@ -241,6 +241,12 @@ class TestRejectedWorkflow:
                     client.execute_workflow({})
         assert mock_request.call_count == 1
 
+    def test_a_missing_node_type_is_named(self, client):
+        """ComfyUI then sends an empty list where it normally sends the errors of each node."""
+        resp = MagicMock(status_code=400)
+        resp.json.return_value = {"error": {"message": "node ConditioningSubtract does not exist"}, "node_errors": []}
+        assert client._describe_rejection(resp) == "node ConditioningSubtract does not exist"
+
     def test_interrupted_job_does_not_hang(self, client):
         ws = MagicMock()
         ws.recv.side_effect = [json.dumps({"type": "execution_interrupted", "data": {"prompt_id": "a"}})]

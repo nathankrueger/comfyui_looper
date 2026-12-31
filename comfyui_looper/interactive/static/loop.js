@@ -14,11 +14,13 @@ let loopStatus = '';
 let scenes = [];            // [{start, length, title, goal}]
 let loadingIndex = null;
 let settings = null;        // settings of the image on screen
+let morph = null;           // {step, length} if it is on the way from one scene to the next
 let overrides = { frames: {}, scenes: {} };     // iteration the change was made at -> field names
 let events = [];            // what has happened in this run, oldest first
 let generation = 0;         // changes when images are remade, so stale thumbnails are not reused
 let marks = [];             // [{image, kind, text}], the small marks under the timeline
 let playing = null;         // set during playback, to a new object each time
+let watcher = null;         // the supervisor: what it is doing, its options and its scores. Null if there is none.
 
 const sceneAt = image => scenes.findLastIndex(s => image >= s.start);
 
@@ -63,6 +65,8 @@ async function poll() {
     $('stats').textContent = describeProgress(loopStatus, progress);
     document.title = `${latestIndex}/${totalImages} ${loopStatus} \u2013 Looper`;
     showNotice(data.error || data.warning, !!data.error || loopStatus === 'paused');
+    watcher = data.supervisor || null;
+    drawWatcher();
 
     if (viewIndex > latestIndex) following = true;     // a reroll deleted the image on screen
     if (following && viewIndex !== latestIndex) show(latestIndex);
@@ -178,7 +182,8 @@ function drawTimeline() {
     });
     if (totalImages) {
         $('playhead').style.left = percent(Math.max(1, viewIndex) + 0.5);
-        const by = e => e.by && e.by !== 'person' ? ` by ${e.by}` : '';
+        const by = e => e.by && e.by !== 'person' ? ` by the ${AI_NAME}` : '';
+        drawScores();
         marks = [
             ...events.filter(e => e.event === 'restart').map(e => ({ image: e.image, kind: 'restart', text: `rerolled from here${by(e)}` })),
             ...events.filter(e => e.event === 'problem' && e.image).map(e => ({ image: e.image, kind: 'problem', text: 'had a problem' })),
@@ -189,6 +194,38 @@ function drawTimeline() {
     const timeline = $('timeline');
     timeline.setAttribute('aria-valuemax', latestIndex);
     timeline.setAttribute('aria-valuenow', viewIndex);
+}
+
+const LOW_SCORE = 4;            // at or below this, the scene has lost its goal
+
+// The goal scores as a line for each scene, since each has a goal of its own.
+function drawScores() {
+    const scores = watcher?.scores || [];
+    // There from the start, so that the first score does not move the picture
+    $('timeline-scores').hidden = !watcher?.on && !scores.length;
+    // The caption is on the right, where the scores of later images will go
+    $('timeline-scores').querySelector('.caption').hidden = latestIndex > 0.7 * totalImages;
+    const x = s => s.image - 0.5, y = s => 10 - s.goal;
+    const lines = scenes.map(scene => scores.filter(s => s.image >= scene.start && s.image < scene.start + scene.length));
+    const svg = $('timeline-scores').querySelector('svg');
+    svg.setAttribute('viewBox', `0 0 ${totalImages} 10`);
+    svg.replaceChildren(...lines.filter(line => line.length > 1).map(line => {
+        const polyline = document.createElementNS('http://www.w3.org/2000/svg', 'polyline');
+        polyline.setAttribute('points', line.map(s => `${x(s)},${y(s)}`).join(' '));
+        return polyline;
+    }));
+    $('timeline-scores').querySelector('.points').replaceChildren(...scores.map(s => el('span', {
+        className: s.goal <= LOW_SCORE ? 'low' : '', style: `left:${100 * x(s) / totalImages}%;top:${10 * y(s)}%`,
+    })));
+}
+
+// The score being pointed at, if the pointer is above the scenes.
+function scoreUnder(event) {
+    const box = $('timeline').getBoundingClientRect(), x = event.clientX - box.left;
+    if (!watcher?.scores.length || event.clientY > $('timeline-scenes').getBoundingClientRect().top) return null;
+    const distance = s => Math.abs((s.image - 0.5) / totalImages * box.width - x);
+    const nearest = watcher.scores.reduce((best, s) => distance(s) < distance(best) ? s : best);
+    return distance(nearest) < 14 ? nearest : null;
 }
 
 function imageUnder(event) {
@@ -211,17 +248,17 @@ function setupTimeline() {
     let peekTimer;
     timeline.addEventListener('pointerdown', e => {
         timeline.setPointerCapture(e.pointerId);
-        show(markUnder(e)?.image ?? imageUnder(e));
+        show((scoreUnder(e) || markUnder(e))?.image ?? imageUnder(e));
     });
     timeline.addEventListener('pointermove', e => {
-        const mark = e.buttons ? null : markUnder(e);
-        const image = mark?.image ?? imageUnder(e), scene = scenes[sceneAt(image)];
+        const mark = e.buttons ? null : markUnder(e), score = e.buttons ? null : scoreUnder(e);
+        const image = (score || mark)?.image ?? imageUnder(e), scene = scenes[sceneAt(image)];
         if (e.buttons) show(image);
         if (e.pointerType === 'touch') return;
         const width = timeline.clientWidth, x = e.clientX - timeline.getBoundingClientRect().left;
         peek.hidden = false;
         peek.style.left = Math.max(84, Math.min(width - 84, x)) + 'px';
-        peek.lastChild.textContent = image > latestIndex
+        peek.lastChild.textContent = score ? `Image ${image}: ${describeScore(score)}` : image > latestIndex
             ? `${scene?.title || ''} (image ${image}, not made yet)`
             : [`Image ${image}`, ...new Set(marks.filter(m => mark && m.image === image).map(m => m.text))].join(', ');
         clearTimeout(peekTimer);
@@ -232,6 +269,81 @@ function setupTimeline() {
         }, 40);
     });
     timeline.addEventListener('pointerleave', () => { clearTimeout(peekTimer); peek.hidden = true; });
+}
+
+// ---------------------------------------------------------------- The supervisor
+
+// A single picture has no health, and only a rehearsal scores beauty
+const describeScore = s => ['goal', 'health', 'beauty'].filter(name => s[name] != null).map(name => `${name} ${s[name]}`).join(', ');
+
+const WATCHER_DOES = {
+    off: () => 'is off',
+    watching: () => 'is watching',
+    judging: d => `is looking at ${d}`,
+    correcting: d => `is correcting. ${d}`,
+    standing_by: () => 'is standing by, because the run was changed by hand',
+    waiting: () => 'could not fix this scene and is waiting for you',
+    unavailable: d => `can't look right now: ${d}`,
+};
+
+function drawWatcher() {
+    const tab = document.querySelector('[data-tab=watcher]');
+    $('watcher').hidden = tab.hidden = !watcher;
+    if (!watcher) return;
+    const { status, detail, scores, on, rehearsal } = watcher, last = scores.at(-1);
+    const over = on && (loopStatus === 'completed' || loopStatus === 'stopped');
+    $('watcher').className = over ? 'off' : status;
+    $('watcher-text').replaceChildren(
+        el('b', {}, `${AI_NAME} ${over ? 'is done' : WATCHER_DOES[status](detail)}`),
+        last ? ` \u00b7 Image ${last.image}: ${describeScore(last)}. ${last.sees}` : '');
+    $('watcher-text').title = $('watcher-text').textContent;
+    $('btn-watcher').textContent = !on ? 'Turn on' : status === 'standing_by' ? 'Hand back' : 'Turn off';
+    $('btn-watcher').hidden = over;
+    tab.textContent = AI_NAME;
+
+    const model = watcher.name[0].toUpperCase() + watcher.name.slice(1);
+    $('watcher-about').textContent = (rehearsal
+        ? `This is a rehearsal: every scene is played in short. The ${AI_NAME} approves the picture that a scene grows out of, plays the scene, changes what is weak and keeps the best try. The result is saved as a new workflow for the long run. `
+        : `The ${AI_NAME} looks at the newest images and scores how well they show the goal of their scene. When a scene falls apart, it goes back to the last good image, changes something and tries again. `)
+        + `If you change a setting or reroll, it stands by until you hand the run back. It sees through the ${model} model.`;
+    for (const option of ['every', 'then']) {       // a rehearsal looks at fixed points and always goes on
+        const field = $('watcher-' + option);
+        (field.closest('.unit') || field).hidden = document.querySelector(`label[for=watcher-${option}]`).hidden = !!rehearsal;
+    }
+    $('btn-watcher-save').textContent = !on ? `Turn the ${AI_NAME} on` : status === 'standing_by' ? `Hand back to the ${AI_NAME}` : 'Save';
+    $('btn-watcher-save').disabled = over;
+    if (!$('watcher-form').contains(document.activeElement)) {
+        for (const option of ['every', 'tries', 'then']) $('watcher-' + option).value = watcher[option];
+    }
+    $('checks').replaceChildren(...scores.toReversed().map(s => el('li', {},
+        el('button', { className: 'link', onclick: () => show(s.image) }, `Image ${s.image}`),
+        el('span', { className: s.goal <= LOW_SCORE ? 'low' : '' }, ` ${describeScore(s)}`),
+        el('div', { className: 'detail' }, s.sees))));
+    if (!scores.length) $('checks').replaceChildren(el('li', { className: 'detail' }, 'None yet.'));
+}
+
+async function commandWatcher(body) {
+    setMessage($('watcher-message'), '');
+    try {
+        await post('/api/supervisor', body);
+    } catch (e) {
+        openTab('watcher');
+        setMessage($('watcher-message'), e.message);
+        return;
+    }
+    document.activeElement?.blur();
+    await poll();
+}
+
+function setupWatcher() {
+    $('btn-watcher').onclick = () => commandWatcher({ on: !watcher.on || watcher.status === 'standing_by' });
+    $('watcher-text').onclick = () => openTab('watcher');
+    $('watcher-form').onsubmit = e => {
+        e.preventDefault();
+        commandWatcher({
+            on: true, every: Number($('watcher-every').value), tries: Number($('watcher-tries').value), then: $('watcher-then').value,
+        });
+    };
 }
 
 // ---------------------------------------------------------------- Playback
@@ -383,7 +495,7 @@ const labelOf = name => FIELDS.find(f => f.name === name)?.label.toLowerCase() |
 function describeChanges(changes = {}) {
     return Object.entries(changes).map(([name, value]) => {
         const text = value === null ? 'off' : typeof value === 'object' ? '' : String(round(value));
-        return labelOf(name) + (text && text.length <= 30 ? ' ' + text : '');
+        return labelOf(name) + (text && text.length <= 60 ? ' ' + text : '');
     }).join(', ');
 }
 
@@ -404,7 +516,23 @@ const EVENTS = {
     problem: e => e.message,
     complete: () => 'Finished',
     stop: () => 'Stopped',
+    supervise: e => e.on ? 'Supervision on' : 'Supervision off',
+    check: e => `Image ${e.image}: ${describeScore(e)}`,
+    settled: e => `Scene ${sceneAt(e.image) + 1} is ready: ${describeScore(e)}`,
+    rehearsed: e => `Saved the tuned workflow as ${e.path.split('/').pop()}`,
+    recovered: e => `Fixed after ${plural(e.tries, 'try').replace('trys', 'tries')}`,
+    gave_up: () => 'Gave up on this scene',
+    restore: e => `Brought back take ${e.restored}`,
+    no_answer: e => `Could not look: ${e.message}`,
 };
+
+// Checks that found nothing wrong are on the timeline and would bury everything else here.
+const isWorthListing = e => e.event !== 'check' || e.goal <= LOW_SCORE;
+
+// The changes to a scene without its prompt, which gets a line of its own. Null if that was all.
+function otherThanPrompt({ prompt, ...others } = {}) {
+    return Object.keys(others).length ? others : null;
+}
 
 function drawHistory() {
     const today = new Date().toDateString();
@@ -412,16 +540,19 @@ function drawHistory() {
         const date = new Date(time), clock = date.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
         return date.toDateString() === today ? clock : `${date.toLocaleDateString([], { month: 'short', day: 'numeric' })}, ${clock}`;
     };
-    $('history').replaceChildren(...events.toReversed().map(e => {
+    $('history').replaceChildren(...events.filter(isWorthListing).toReversed().map(e => {
         const text = EVENTS[e.event]?.(e) ?? e.event;
-        const who = e.by && e.by !== 'person' ? ` \u00b7 ${e.by}` : '';
+        const who = e.by && e.by !== 'person' ? ` \u00b7 ${AI_NAME}` : '';
         return el('li', { className: e.event },
             el('div', { className: 'when' }, when(e.time) + who),
             e.image ? el('button', { className: 'link', onclick: () => show(e.image) }, text) : el('div', {}, text),
             ...[
                 e.reason,
+                e.event === 'check' && e.sees,
+                e.set_scene?.prompt && `New prompt: ${e.set_scene.prompt}`,
+                e.event === 'supervise' && e.on && `Every ${e.every} images, ${e.tries} tries, then ${e.then}`,
                 e.set && `Image ${e.image}: ${describeChanges(e.set)}`,
-                e.set_scene && `${sceneChangeLabel(e.image)}: ${describeChanges(e.set_scene)}`,
+                ...[otherThanPrompt(e.set_scene)].filter(Boolean).map(changes => `${sceneChangeLabel(e.image)}: ${describeChanges(changes)}`),
                 e.take && `${plural(e.images, 'old image')} kept in takes/${String(e.take).padStart(3, '0')}`,
             ].filter(Boolean).map(line => el('div', { className: 'detail' }, line)));
     }));
@@ -435,6 +566,7 @@ async function loadSettings() {
     try { data = await api('/api/settings/' + index); } catch (e) { /* shown as unavailable below */ }
     if (index !== viewIndex) return;                    // moved on while waiting
     try { settings = JSON.parse(data.settings); } catch (e) { settings = null; }
+    morph = data.morph;
     drawSettings();
     if (!$('tab-override').hidden) fillForm();
 }
@@ -460,7 +592,8 @@ function drawSettings() {
         goal !== s.prompt && row('Goal', goal),         // without one of its own, a scene's goal is its prompt
         row('Prompt', s.prompt),
         row('Avoid', s.neg_prompt),
-        el('div', { className: 'numbers' }, row('Denoise', round(s.denoise_amt)), row('Steps', s.denoise_steps), row('CFG', round(s.cfg))),
+        morph && row('Morph', `${morph.step} of ${morph.length}, on the way ${morph.step < morph.length ? 'to' : 'in'} this scene`),
+        el('div', { className: 'numbers' }, row('Denoise', round(s.denoise_amt)), row('Steps', s.denoise_steps), row('CFG', round(s.cfg)), s.hold ? row('Hold', round(s.hold)) : null),
         list('Transforms, in order', s.transforms?.filter(Boolean).map(describeTransform)),
         list('LoRAs', s.loras?.map(l => [l.lora_path.replace(/\.safetensors$/, ''), round(l.lora_strength)])),
         list('Concept shifts', s.con_deltas?.map(c => [`${c.pos}, not ${c.neg}`, round(c.strength)])),
@@ -470,13 +603,14 @@ function drawSettings() {
     ].filter(Boolean));
 }
 
+function openTab(name) {
+    document.querySelectorAll('.tabs button').forEach(t => t.setAttribute('aria-selected', t.dataset.tab === name));
+    document.querySelectorAll('.tab-content').forEach(c => c.hidden = c.id !== 'tab-' + name);
+    if (name === 'override') fillForm();
+}
+
 function setupTabs() {
-    const tabs = document.querySelectorAll('.tabs button');
-    tabs.forEach(tab => tab.onclick = () => {
-        tabs.forEach(t => t.setAttribute('aria-selected', t === tab));
-        document.querySelectorAll('.tab-content').forEach(c => c.hidden = c.id !== 'tab-' + tab.dataset.tab);
-        if (tab.dataset.tab === 'override') fillForm();
-    });
+    document.querySelectorAll('.tabs button').forEach(tab => tab.onclick = () => openTab(tab.dataset.tab));
 }
 
 // ---------------------------------------------------------------- Change tab
@@ -484,9 +618,11 @@ function setupTabs() {
 const FIELDS = [
     { name: 'prompt', label: 'Prompt', kind: 'text', rows: 4 },
     { name: 'neg_prompt', label: 'Avoid', kind: 'text', rows: 2 },
+    { name: 'morph', label: 'Morph into this over (images)', kind: 'count', min: 0, max: 100, sceneOnly: true, hint: 'As for the whole run' },
     { name: 'denoise_amt', label: 'Denoise', kind: 'number', min: 0, max: 1, step: 0.01, example: '0.6 + 0.1*sin(0.2*n)' },
     { name: 'denoise_steps', label: 'Steps', kind: 'number', min: 1, max: 100, step: 1, example: '30 + n % 10' },
     { name: 'cfg', label: 'CFG', kind: 'number', min: 1, max: 30, step: 0.1, example: '7 + relu(2*sin(n))' },
+    { name: 'hold', label: "Hold on to the scene's picture", kind: 'number', min: 0, max: 1, step: 0.01, example: '0.25' },
     { name: 'transforms', label: 'Transforms', kind: 'json', example: '[{"name": "zoom_in", "zoom_amt": 0.05}]' },
     { name: 'loras', label: 'LoRAs', kind: 'json', example: '[{"lora_path": "style.safetensors", "lora_strength": 0.7}]' },
     { name: 'canny', label: 'Canny edges', kind: 'json', example: '{"low_thresh": 0.1, "high_thresh": 0.5, "strength": 0.7}' },
@@ -512,6 +648,8 @@ function buildForm() {
             control = el('textarea', { id, rows: field.rows || 1, className: kind === 'json' ? 'json' : '', spellcheck: kind === 'text' });
         } else if (kind === 'line') {
             control = el('input', { id, type: 'text', spellcheck: false });
+        } else if (kind === 'count') {
+            control = el('input', { id, type: 'number', min: field.min, max: field.max, step: 1 });
         } else if (kind === 'seed') {
             control = el('div', { className: 'pair' },
                 el('input', { id, type: 'text', inputMode: 'numeric' }),
@@ -532,7 +670,8 @@ function buildForm() {
 
 function fillField(field, value, sceneMode) {
     const input = $('ovr-' + field.name);
-    const hint = value == null ? (sceneMode ? 'Same as the scene before' : 'Not set') : '';
+    if (field.sceneOnly) $('field-' + field.name).hidden = !sceneMode;
+    const hint = value == null ? (field.hint || (sceneMode ? 'Same as the scene before' : 'Not set')) : '';
     if (field.kind === 'json') {
         input.value = value == null ? '' : JSON.stringify(value, null, 2);
         input.placeholder = hint && `${hint}. Example: ${field.example}`;
@@ -573,8 +712,8 @@ function clearEdits() {
 // Read the edited fields. Throws with a message naming the field that is wrong.
 function readForm() {
     const result = {}, sceneMode = isSceneMode();
-    for (const { name, label, kind, min, max } of FIELDS) {
-        if (!edited.has(name)) continue;
+    for (const { name, label, kind, min, max, sceneOnly } of FIELDS) {
+        if (!edited.has(name) || (sceneOnly && !sceneMode)) continue;
         const text = $('ovr-' + name + (kind === 'number' && sceneMode ? '-expr' : '')).value.trim();
         if (kind === 'json') {
             try { result[name] = text ? parseJson(text) : null; } catch (e) { throw new Error(`${label}: ${e.message}`); }
@@ -810,6 +949,7 @@ function setupPreferences() {
 setupTimeline();
 setupTransport();
 setupTabs();
+setupWatcher();
 setupForm();
 setupExport();
 setupPreferences();

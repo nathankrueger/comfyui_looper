@@ -21,6 +21,20 @@ def _make_test_image(width=256, height=256):
     arr[:, :, 2] = 128
     return Image.fromarray(arr)
 
+@pytest.mark.parametrize('effect', [
+    {'name': 'fisheye', 'strength': 0.2}, {'name': 'fisheye', 'strength': -0.2},
+    {'name': 'wave', 'strength': 10, 'period': 30, 'rate': 4}, {'name': 'wave', 'strength': 10, 'period': 30, 'rate': 1},
+    *({'name': 'perspective', 'strength': 20, 'shrink_edge': edge} for edge in ('top', 'bottom', 'left', 'right')),
+    {'name': 'rotate', 'angle': 5}, {'name': 'spiral', 'strength': 1}, {'name': 'kaleidoscope', 'segments': 5},
+    {'name': 'ripple', 'amplitude': 5, 'wavelength': 40}, {'name': 'elastic', 'strength': 30, 'smoothness': 5},
+], ids=lambda e: '-'.join(str(v) for v in e.values()))
+def test_no_effect_brings_in_black(effect):
+    """The loop feeds every image back in, so a thin black edge would soon cover the picture."""
+    white = Image.new('RGB', (200, 160), 'white')
+    result = Transform.apply_transformations(white, [effect], AutomaticTransformParams(3, 0, 10, None))
+    assert result.size == white.size
+    assert np.asarray(result).min() > 250
+
 class TestZoomOutTransform:
     def test_registered_in_library(self):
         assert 'zoom_out' in TRANSFORM_LIBRARY

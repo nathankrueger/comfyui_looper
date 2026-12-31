@@ -1,0 +1,6 @@
+{
+    "url": "http://localhost:8484",
+    "model": "muse-lite",
+    "name": "muse",
+    "key_file": "/path/to/api-key.txt"
+}

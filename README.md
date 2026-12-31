@@ -29,6 +29,7 @@ While it runs you can:
 - **Scrub** through every image on the timeline, or step with the arrow keys.
 - **Change** the settings of one image or of the rest of the scene, and **reroll** from there. The images it replaces are kept in the run's `takes/` folder.
 - **Pause** whenever you like. The **History** tab lists what happened, who did it and why.
+- **Let the AI Director drive**, if you have [set it up](#the-ai-director).
 - **Export** at any time, with music if you like.
 - **Stop** and resume the run another day.
 
@@ -51,6 +52,7 @@ Images go to `output/<workflow>_<time>/`, and the run can be opened from the bro
 | `-p` | Repeat the whole run this many times |
 | `-z` | Keep the images in one zip file |
 | `-t`, `-a` | Animation type (`gif` or `mp4`) and file name |
+| `--morph` | Turn each scene into the next over this many images, see [below](#from-one-scene-to-the-next) |
 | `-x name:value` | Animation settings: `frame_delay` (ms), `max_dim` (px), `v_bitrate`, `mp3_file`, `bounce` |
 | `-l file` | Only write out every image's final settings, without drawing |
 
@@ -75,10 +77,11 @@ A workflow is a JSON file with a list of scenes. Anything a scene leaves out car
             ]
         },
         {
-            // first image breaks away from the reef, the rest pulse gently
+            // the reef turns into a jungle over 8 images, and then the jungle pulses gently
             "loop_iterations": 60,
+            "morph": 8,
             "prompt": "a neon jungle at night, psychedelic",
-            "denoise_amt": "0.8 if n == offset else 0.6 + 0.1*sin(0.3*n)",
+            "denoise_amt": "0.6 + 0.1*sin(0.3*n)",
             "transforms": [
                 {"name": "rotate", "angle": "2*sin(0.1*n)"},
                 {"name": "zoom_in", "zoom_amt": 0.02}
@@ -90,9 +93,28 @@ A workflow is a JSON file with a list of scenes. Anything a scene leaves out car
 
 `denoise_amt` matters most. Around 0.5 to 0.65 the picture evolves. Below 0.4 it barely moves. At 1 the image before is ignored completely.
 
-A scene can have a `goal`, such as `"Marge, recognizable, in a hair salon"`. It says what must stay recognizable, for whoever judges the pictures. The image model never sees it. Without one, the prompt is the goal.
+A scene can have a `goal`, such as `"a green frog playing a golden saxophone in a jazz club"`. It says what must stay recognizable, for whoever judges the pictures. The image model never sees it. Without one, the prompt is the goal.
 
 Scenes can also use `loras`, `canny` (keep the outlines), and `con_deltas` (push away from one idea and toward another). The files in `data/` have examples of each.
+
+### From one scene to the next
+
+![A fox in a yellow raincoat turns into a frog with a saxophone over eight images](docs/images/morph.jpg)
+
+`"morph": 8` turns the scene before into this one over 8 images. Put it in a scene, or next to `version` for every scene that has none of its own. `--morph 8` and the field above the workflow list do the same for one run. 5 to 10 works well, and 0 turns it off.
+
+Denoise alone can hardly do this. Up to some value the old picture stays, and a little above it the new one is there in a single step. So the looper takes that single step first, on the side, and uses the result as a destination. Each image of the morph takes over some more patches of it, and the model redraws the mixture. That costs one extra image per scene.
+
+- During a morph, its own denoise replaces the scene's, so an older `0.8 if n == offset` kick does no harm.
+- If the picture still loses the subject after the morph, the scene's effects are stronger than its denoise can repair. A strong `spiral` or a `kaleidoscope` does that.
+- `kaleidoscope` and `mirror` turn any picture into another one at once. During a morph they only come in with the destination.
+- The destination pictures are in the run's `morphs/` folder. Rerolling the first image of a morph draws a new one.
+
+### Keep a scene alive
+
+A loop decays: detail melts, one color takes over, and the subject grows out of the frame. `"hold": 0.25` in the first scene prevents that, and the other scenes inherit it. It puts a quarter of the picture that the scene began with back into every image, so the subject stays while everything keeps moving. 0.12 to 0.35 is the useful range.
+
+`"picture": "data/img/fox.png"` gives a scene the picture to turn into and hold on to. Without one, the model draws it.
 
 ### Expressions
 
@@ -117,18 +139,46 @@ Applied in order, before each image is redrawn:
 
 `python comfyui_looper/main.py -h` lists their parameters, and `python scripts/generate_transform_examples.py` draws an example of each.
 
-`fisheye`, `perspective` and `wave` leave a thin black edge on every pass, and it can creep inward. Follow them with a small `zoom_in`.
+`kaleidoscope` and `mirror` make fine patterns, but no character survives them.
 
 ## If a scene goes wrong
 
 | What you see | Try |
 |---|---|
-| Fades to a blank or a single blob | Reroll from before it started, with denoise near 0.8 on that image |
-| A dark frame closes in | Less `fisheye`, `perspective` or `wave`, or more `zoom_in` |
-| The subject never appears | Higher denoise on the scene's first image, or put the subject first in the prompt |
+| Detail melts, or one color takes over | `hold` at 0.25, or 0.1 more than now |
+| The subject grows until it is cut off | `zoom_in` at 0.02 to 0.03 |
+| Nothing happens any more | Less `hold`, or a little `spiral` or `rotate` |
+| Fades to a blank or a single blob | Reroll the rest of the scene from before it started, with a morph of 8 images |
+| The subject never appears | Put it first in the prompt, with weight: `(green frog:1.3) character, plaid jacket, ...`. Then a morph into the scene |
 | No connection between images | Denoise has reached 1. The workflow list warns about this |
 
-An AI that watches for these and fixes them is [planned](docs/ai-supervision.md).
+## The AI Director
+
+A vision model on your own computer can tune a workflow before a long run, and watch the run itself.
+
+**Rehearse** a workflow first, with the button next to **Start** or with `--rehearse`. Every scene is played in short. The AI Director approves the picture that the scene grows out of, or has it drawn again. Then it scores the scene, changes what is weak and keeps the best try. The result is a new workflow in your list, with a picture for every scene. What the director knows about good scenes is in its [guide](comfyui_looper/supervisor/guide.md), which you can extend.
+
+```bash
+python comfyui_looper/main.py -I -j data/neon_hollow.json --rehearse
+```
+
+**During a run** it scores every few images how well the newest ones still show the goal of their scene. When a scene collapses or loses its subject, it goes back to the last good image, changes something from a [fixed list](comfyui_looper/supervisor/corrections.py), such as the prompt or the denoise, and tries again. After three tries it goes back to the best one and waits for you.
+
+**Set it up:** you need a [llama.cpp](https://github.com/ggml-org/llama.cpp) server that loads models on request, with a model that can see. Copy `supervisor.example.json` to `supervisor.json` and fill in its address, the model's name and the path of the file with its API key, if it has one.
+
+**Use it:** the workflow list then has a checkbox for it, and the control page shows what the AI Director is doing, with a line of scores above the timeline. The **AI Director** tab turns it on or off at any time and has its options. From the command line, add `--supervise`:
+
+```bash
+python comfyui_looper/main.py -j data/evolution.json -t mp4 -a evolution.mp4 --supervise --every 20 --tries 2
+```
+
+- **You are in charge.** If you change a setting or reroll, the AI Director stands by until you press **Hand back**.
+- **Nothing is lost.** Images that it replaces are kept in `takes/`, and **History** says what it changed and why.
+- **It costs some time.** A check takes about 6 seconds with SDXL. SD3.5 and Flux need the whole graphics card, so the two models take turns and a check takes about 25.
+- **Give scenes a `goal`** that names what must stay recognizable. A long prompt makes a vague one.
+- If the server is busy or gone, the run simply goes on without it.
+
+[docs/ai-supervision.md](docs/ai-supervision.md) has the rules, the measurements and what is still missing.
 
 ## Develop
 

@@ -49,6 +49,9 @@ python scripts/generate_transform_examples.py
 - `-z, --zip-storage` — Store output images in a ZIP file instead of loose PNGs
 - `-I, --interactive` — Launch Flask web UI
 - `-P, --port` — Web UI port (default: 5000)
+- `--morph` — Turn each scene into the next over this many images
+- `--rehearse` — Tune every scene of a workflow in short before the long run, and save the result as a new workflow
+- `--supervise`, `--every`, `--tries`, `--then` — Let a vision model watch the run and correct it (see Supervisor below)
 - `--host` — Address the web UI listens on (default: `0.0.0.0`). The UI has no login
 
 ## Architecture
@@ -82,9 +85,23 @@ Flask-based web interface for live loop control:
 - **Resume** (no restart): Re-runs the discarded iteration with current (possibly overridden) settings. Never removes frames; always continues from where things left off regardless of viewed frame.
 - **Overrides**: Accepted at any time. If one affects the frame in flight, that frame is redone. Values are checked by `parse_overrides()` before anything changes, then saved into the run folder's workflow JSON without losing its comments. Images that already exist are not regenerated.
 - **Frame and scene overrides**: `frame_overrides` change one iteration. `scene_overrides` apply from an iteration to the end of its scene and may hold expressions. Both are keyed by iteration and laid over the elaborated workflow, which is never modified, so later scenes do not inherit them. Frame overrides win. The older `formula_overrides` (keyed by scene number) is converted on load.
+- **Restore a take**: `LoopState.request_restore(take)` brings back the images of a take with the changes that were in force. The images they replace become a new take. Only the supervisor uses this so far.
 - **Restart from frame N**: Moves images from N onward to `takes/`, regenerates frame N with a new seed (unless seed was explicitly overridden), then auto-resumes. N may be at most one past the latest image. Also works after the run has finished. `/api/restart` takes `overrides` and `scene_overrides` too, and applies all of it or none of it.
 - **Events**: `events.jsonl` (`utils/event_log.py`) records every pause, change, restart and problem. Requests can carry `by` and `reason`. Without `by`, it was a person.
 - **Seeds**: No two frames of a run share a seed unless the user set it. Repeating a seed burns its noise pattern into the picture.
+
+### Supervisor (`comfyui_looper/supervisor/`)
+Watches a run through a vision model and corrects scenes that go wrong. `docs/ai-supervision.md` has the reasons and measurements.
+
+- **`supervisor.py`** — The rules. `looper_main()` calls `Supervisor.review(image)` between images, on the loop's thread. It decides whether a check is due, asks the judge, and acts through `LoopState` like anyone else (`request_restart`, `request_restore`, `pause`). It never raises.
+- **`judge.py`** — The client for the vision model (a llama.cpp server that loads models on request) and the handover of the graphics card: `acquire()`, `ask()`, `release()`. With SDXL the judge stays loaded next to it. Otherwise they take turns.
+- **`corrections.py`** — The only things the supervisor may change. None of them may cut: a new picture is always morphed into. The judge picks one by name, and `parse_overrides()` checks the values.
+- **`guide.md`** — What works, as told to the judge with every rehearsal question. The long version is `.claude/skills/workflow-json/BKM.md`. Keep both in step, and this one under a page: the judge has room for 8,000 tokens.
+- **`rehearsal.py`** — `Rehearsal` is a `Supervisor` for a shortened workflow (`--rehearse`, or Rehearse on the start page). It has the judge approve the picture of each scene, plays the scene in short, lets the judge set values (`tune()` in `corrections.py`, bounds in `KNOBS`), and writes the best attempts to `data/user/<name>_tuned.json` with their pictures.
+- **Configuration**: `supervisor.json` in the project root, ignored by git. Without it there is no supervisor and the pages do not mention one. See `supervisor.example.json`.
+- **The judge only scores and suggests.** Thresholds and steps are constants at the top of `supervisor.py`. The prompts were tested on labelled images, so test again after changing them.
+- **A person wins.** `LoopState.get_revision()` goes up with every change and restart. If it moved and the supervisor did not do it, it stands by until `Supervisor.start()` is called again. Its own commands carry `if_revision`, so they are refused if someone was faster.
+- **State lives in the event log.** Scores are worked out from `events.jsonl` by `scores_in()`, which follows images into takes and back.
 
 ### Settings System (`comfyui_looper/utils/json_spec.py`)
 `LoopSettings` is a dataclass representing per-iteration config (prompts, seeds, denoise params, transforms, loras, canny, clip, etc.). `goal` is for whoever judges the images and is never sent to the model or changed by overrides. Read it with `SettingsManager.get_goal()`. Unset fields use sentinel values (`EMPTY_OBJECT`, `EMPTY_LIST`, `EMPTY_DICT`) that trigger inheritance from the previous `LoopSettings`.
@@ -100,6 +117,16 @@ Expressions work in: `denoise_amt`, `denoise_steps`, `cfg`, `con_deltas` strengt
 
 ### Image Transforms (`comfyui_looper/image_processing/transforms.py`)
 25 transform classes inheriting from `Transform` base class, discovered via `all_subclasses()`. Categories: zoom variants (5), fold/squeeze (4), distortions (wave, spiral, ripple, elastic, fisheye), geometric (rotate, perspective, pan, mirror, kaleidoscope), color (hue_shift, color_channel_offset, contrast_brightness), composite (paste_img, blend_ref), and retro (pixelate). Each transform has expression-evaluable parameters via `EVAL_PARAMS`.
+
+### Morphs (`comfyui_looper/image_processing/morph.py`)
+Scenes should blend into each other. `morph` is the number of images that takes, per scene, per workflow (top level) or per run (`--morph`, start page). `LoopState.get_morph(iter)` says where an image is on the way. A morph begins with every new prompt, also one from a scene override, and wherever a scene override sets `morph`.
+
+- `_draw_destination()` in `looper_workflow.py` draws the new scene in one step from the last image before it and keeps that in `morphs/`. A morph draws it at its first image, so a reroll from there draws another.
+- `pull_toward()` mixes in the share of the destination that belongs to the step, patch by patch, and restores the contrast. The model then redraws the mixture at `engine.MORPH_DENOISE`.
+- `hold` (`hold_on()`) puts a share of the scene's picture and most of its colors back into every image after that. Without it, scenes decay within 20 images. The picture is the morph's destination, the scene's first image if there was no morph, or the one given as `picture`.
+- Every image notes the picture it was made with in its settings (`picture`), and the next image reads it there. So a take brings its picture back.
+- Mixing the prompts of both scenes was built, compared with the same destination and seeds, and removed: it made no difference.
+- Mixing only the prompts, or raising only the denoise, was tried and does not work.
 
 ### Image Store (`comfyui_looper/utils/image_store.py`)
 `ImageStore` ABC with two implementations:
@@ -126,4 +153,4 @@ HTTP/WebSocket client for communicating with remote ComfyUI server: image upload
 
 ## Planned
 
-`docs/ai-supervision.md` is the plan for running headless under an AI supervisor (phase 1 of 5 is built): the GPU handover between the image model and Muse (with measurements), the judging and correction rules, and the command line.
+`docs/ai-supervision.md` is the plan for AI-supervised runs. Watching and correcting are built. The command line for other agents (phase 2) and what long unattended runs still need (phase 6) are not.

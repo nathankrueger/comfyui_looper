@@ -1,22 +1,41 @@
 # ComfyUI Looper Workflow JSON - Best Known Methods (BKM)
 
+`comfyui_looper/supervisor/guide.md` is the short version of this for the vision model that tunes and supervises runs. If a rule changes here, change it there too. `data/neon_hollow.json` is a workflow written by these rules.
+
 ## Rules
+
+### Rule 0: Hold On to the Scene
+A loop decays. Every image is made from the one before, so detail melts, one color takes over and the subject grows out of the frame. Set `"hold": 0.25` in the first scene (the others inherit it). It puts a quarter of the picture that the scene began with back into every image, and most of its colors.
+
+Measured with SDXL on the same scene, after 21 images:
+
+| | Detail (37 at the start) | Share of the largest color |
+|---|---|---|
+| zoom 0.03, denoise 0.5, no hold | 8 | 53% |
+| the same with `hold` 0.15 | 16 | 26% |
+| zoom 0.03, denoise 0.55, `hold` 0.25 | 22 | 26% |
+
+0.12 to 0.35 is the useful range. Below that a scene drifts, above it hardly anything moves.
+
+### Rule 0b: The First Picture Decides
+What is not in the picture that a scene begins with will not appear later. Check that one before tuning anything else. `--rehearse` does that with Muse, and saves the approved picture of each scene in its `picture`.
 
 ### Rule 1: Minimum Denoise Threshold
 `denoise_amt` below 0.4 does basically nothing. Don't waste iterations on values that low unless you have a specific reason (e.g. a ramp-up expression that passes through low values briefly).
 
 ### Rule 2: Scene Transition Technique
-When moving from one scene to another, temporarily bump `denoise_amt` on the first frame of the new section. This helps the model "break away" from the previous scene. Common pattern:
+Scenes should blend into each other. Set `"morph": 8` next to `version`, and every scene turns into the next over 8 images. A scene can have its own `morph`, and 0 lets it start at once. 5-10 is a good range.
+
+Do not try to get this with denoise. It works like a switch: the old picture either stays, or the new one is there in one frame. The older pattern below is a hard cut, so use it only where a cut is wanted (with `"morph": 0`):
 ```
 "0.8 if (n - offset) == 0 else <other expression>"
 ```
-This makes the first frame use 0.8 (strong generation) while subsequent frames use a lower/dynamic value.
 
 ### Rule 3: Aggressive Zoom Degrades Edges
-Zooming in too aggressively causes details to be lost at the edges, sometimes permanently. The lost edge content gets filled with artifacts that compound over iterations. Keep `zoom_amt` conservative (0.01-0.03 for subtle, max ~0.09 for dramatic effect).
+Zooming in too aggressively causes details to be lost at the edges, sometimes permanently. The lost edge content gets filled with artifacts that compound over iterations. Keep `zoom_amt` at 0.02-0.03. At 0.05 the subject is cut off within 20 images, `hold` or not. More than that only makes sense for a few images.
 
 ### Rule 4: Emphasis Frame Pattern
-Use single-iteration sections (loop_iterations: 1) with high denoise (0.7-0.8) at major narrative beats. Follow with a multi-iteration section (30-80 frames) at lower denoise (0.55-0.65) to let the scene "breathe" and evolve.
+For a deliberate cut, use single-iteration sections (loop_iterations: 1) with high denoise (0.7-0.8) at major narrative beats, and no `morph`. Follow with a multi-iteration section (30-80 frames) at lower denoise (0.55-0.65) to let the scene "breathe" and evolve.
 
 ### Rule 5: Sine Oscillation for Organic Feel
 Using `sin()` in denoise_amt expressions creates a breathing/pulsing effect that prevents the animation from feeling static. Common patterns:
@@ -51,6 +70,9 @@ This oscillates between 8 and 11, never going below 8. Adds variety without dest
 |-------|------|-------|
 | `loop_iterations` | int | Frames this section generates. Required per section. |
 | `goal` | string | What must stay recognizable, e.g. `"Marge, recognizable, in a hair salon"`. For whoever judges the images; the model never sees it. Describe the subject, not the style, since distortion is the point. Default: the prompt. |
+| `morph` | int | Over how many frames the scene before turns into this one. 0 = starts at once. Default: the top-level `morph` of the file. Not inherited from the section before. |
+| `hold` | float/expr | How much of the scene's first picture goes back into every image, 0 to 1. See Rule 0. Default: off. |
+| `picture` | string | An image that this scene turns into and holds on to, relative to the project folder. Without one, the model draws it. Not inherited. In the first scene it is also the starting image. |
 | `seed` | int | Seed of the section's first frame only. Every other frame always gets a new one. Usually omitted. |
 | `checkpoint` | string | Model checkpoint filename. Usually only set in first section. |
 | `prompt` | string | Positive prompt. |
@@ -96,7 +118,7 @@ Operators include `%`, `//`, comparisons such as `0 < n < 10`, and `a if test el
 "0.6 + 0.15*sin(0.4*n)"  // Pulse around 0.6
 ```
 
-**Conditional first-frame bump (Rule 2):**
+**Conditional first-frame bump, a hard cut (Rule 2):**
 ```
 "0.8 if (n - offset) == 0 else 0.6"
 ```
@@ -165,6 +187,8 @@ Crop from the center and stretch back to original size. Similar to zoom but only
 
 ### Distortion Transforms
 
+All of these continue the picture past its edge, so none of them brings in black.
+
 **`fisheye`** — Barrel distortion radiating from center. Positive values push outward (convex), negative values pull inward (concave).
 - `strength` (expr): Distortion intensity. 0.1 mild, 0.21 strong. Can be negative for inverse.
 ```json
@@ -231,6 +255,7 @@ Crop from the center and stretch back to original size. Similar to zoom but only
 
 **`kaleidoscope`** — Radial symmetry effect. Maps all angles into repeating wedges with alternating mirroring.
 - `segments` (expr): Number of symmetry segments. Must be >= 2. 4-8 typical.
+- It always destroys a character, `hold` or not. Use it for scenes where the pattern itself is the point.
 ```json
 {"name": "kaleidoscope", "segments": 6}
 ```
@@ -308,9 +333,12 @@ Transform parameters can be expressions, enabling animated transforms (e.g. `"an
 ---
 
 ## Prompt Tips
-- Lead with mood/style: "lsd", "dmt", "psychedelic", "trip"
-- Core subject next: character, creature, scene
-- End with quality modifiers: "detailed", "4k", "photorealistic"
+- The subject first, with weight, then what it wears or does, then the place, then the style: `"(green frog:1.3) character, plaid jacket, playing a golden saxophone, smoky jazz club, psychedelic cartoon, bold ink outlines, vivid neon colors, intricate patterns, highly detailed"`
+- Do not write sentences. "a fox street artist spray painting a wall" gives a person in front of a painted fox. An animal with a human job becomes a human. Call it a "character" and list the rest.
+- For an animal in a color it does not have, do all three: name the fur (`(fox with teal fur:1.4)`), keep the natural color out of the rest of the prompt, and put it in `neg_prompt` (`(orange fur:1.4), red fur`). Weight alone did nothing.
+- One subject per scene, and two named colors at most. With three, SDXL hands them out differently on every draw. That goes for `goal` too: name the subject and the one or two things that make it recognizable.
+- Poses and actions, such as juggling, come out by luck. What a character wears, holds or stands in is reliable, so put that into `goal`.
+- Close-ups give simple backgrounds
 - Keep prompts concise. Rarely exceed 150 tokens.
 - Negative prompts are optional but useful for correcting recurring issues (e.g. "blurry, overexposed")
 
@@ -323,9 +351,9 @@ Structure workflows as a story with 8-16 scenes. Each scene: 1-100 iterations (t
 
 ### Scene Transition Checklist
 1. Change the prompt
-2. Bump denoise on first frame (Rule 2)
-3. Optionally change transforms/LoRAs
-4. Consider a 1-frame emphasis section before the main section (Rule 4)
+2. Check that `morph` is set for the workflow or the scene (Rule 2)
+3. Optionally change transforms/LoRAs. Strong `spiral` or `kaleidoscope` can wreck the new subject right after the morph
+4. Only for a deliberate cut: a 1-frame emphasis section before the main section (Rule 4)
 
 ### Model-Specific Defaults
 | Model | denoise_steps | Notes |

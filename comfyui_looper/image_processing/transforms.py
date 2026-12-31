@@ -388,7 +388,8 @@ class FisheyeTransform(Transform):
         y_new = center_y + r * np.sin(theta)
 
         # Remap the image using the new coordinates
-        fisheye_img = cv2.remap(np.array(img), x_new.astype(np.float32), y_new.astype(np.float32), cv2.INTER_LINEAR)
+        fisheye_img = cv2.remap(np.array(img), x_new.astype(np.float32), y_new.astype(np.float32), cv2.INTER_LINEAR,
+                                borderMode=cv2.BORDER_REFLECT)
         return Image.fromarray(fisheye_img)
 
 # algorithm taken from https://stackoverflow.com/questions/16702966/rotate-image-and-crop-out-black-borders
@@ -461,7 +462,8 @@ class RotateTransform(Transform):
             image,
             affine_mat,
             (new_w, new_h),
-            flags=cv2.INTER_LINEAR
+            flags=cv2.INTER_LINEAR,
+            borderMode=cv2.BORDER_REFLECT    # the crop is not exact, and black would leave a dark rim
         )
 
         return result
@@ -545,7 +547,7 @@ class RotateTransform(Transform):
 
 _PROJECT_ROOT = str(Path(__file__).resolve().parent.parent.parent)
 
-def _resolve_img_path(img_path: str) -> str:
+def resolve_img_path(img_path: str) -> str:
     """Resolve img_path: absolute paths used as-is, relative paths resolved against project root."""
     if isabs(img_path):
         return img_path
@@ -562,7 +564,7 @@ class PasteImageTransform(Transform):
     def transform(self, img: Image) -> Image:
         init_width, init_height = img.size
         opacity: float = self.params['opacity']
-        paste_img_path = _resolve_img_path(self.params['img_path'])
+        paste_img_path = resolve_img_path(self.params['img_path'])
 
         paste_img = Image.open(paste_img_path).convert('RGB')
         paste_img = paste_img.resize((init_width, init_height))
@@ -635,7 +637,7 @@ class BlendRefTransform(Transform):
     def transform(self, img: Image) -> Image:
         init_width, init_height = img.size
         opacity: float = self.params['opacity']
-        img_path: str = _resolve_img_path(self.params['img_path'])
+        img_path: str = resolve_img_path(self.params['img_path'])
         blend_mode: str = self.params.get('blend_mode', 'normal')
         mask_type: str = self.params.get('mask', 'uniform')
         mask_invert: bool = self.params.get('mask_invert', False)
@@ -736,8 +738,11 @@ class WaveDistortionTransformation(Transform):
         modval = (n / rate) % rate
         positive = modval > (rate / 4) and modval <= ((rate*3) / 4)
 
-        result = ImageOps.deform(img, WaveDistortionTransformation.WaveDeformer(positive=positive, period=period, strength=strength))
-        return result
+        # The waves reach past the edge. Continue the picture there, or black would come in.
+        margin = abs(strength) + 1
+        padded = cv2.copyMakeBorder(np.asarray(img), margin, margin, 0, 0, cv2.BORDER_REFLECT)
+        result = ImageOps.deform(Image.fromarray(padded), WaveDistortionTransformation.WaveDeformer(positive=positive, period=period, strength=strength))
+        return result.crop((0, margin, img.width, margin + img.height))
 
 class PerspectiveTransformation(Transform):
     NAME = 'perspective'
@@ -837,7 +842,7 @@ class PerspectiveTransformation(Transform):
                 raise Exception(f"Illegal value for shrink_edge: {shrink_edge}")
 
         matrix = cv2.getPerspectiveTransform(src_pts, dest_pts)
-        result = cv2.warpPerspective(image, matrix, (image_width, image_height))
+        result = cv2.warpPerspective(image, matrix, (image_width, image_height), borderMode=cv2.BORDER_REFLECT)
 
         # resize back to initial size
         resized_result = Image.fromarray(result).resize((image_width, image_height))

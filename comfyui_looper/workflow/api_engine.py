@@ -10,11 +10,12 @@ from utils.json_spec import LoopSettings
 from utils.comfyui_client import ComfyUIClient
 from utils.util import resize_image_match_area
 
-# Model-specific constants
+# Model-specific constants. `morph_denoise` is what a model needs to make one picture out of a
+# mixture of two. The same denoise does much less in Flux than in SDXL.
 MODEL_CONFIGS = {
-    "sdxl": {"area": 1024**2, "latent_reduction": 8},
-    "flux1d": {"area": 1024**2, "latent_reduction": 8},
-    "sd3.5": {"area": 1024**2, "latent_reduction": 8},
+    "sdxl": {"area": 1024**2, "latent_reduction": 8, "morph_denoise": 0.5},
+    "flux1d": {"area": 1024**2, "latent_reduction": 8, "morph_denoise": 0.5},
+    "sd3.5": {"area": 1024**2, "latent_reduction": 8, "morph_denoise": 0.5},
 }
 
 # Default settings per model type (mirrors the old engine DEFAULT_SETTING_DICTs)
@@ -47,6 +48,7 @@ class APIWorkflowEngine(WorkflowEngine):
         self.client = client
         self.builder_fn = BUILDER_MAP[model_type]
         self.config = MODEL_CONFIGS[model_type]
+        self.MORPH_DENOISE = self.config["morph_denoise"]
 
         self.NAME = model_type
         self.DEFAULT_SETTING_DICT = MODEL_DEFAULTS.get(model_type, {})

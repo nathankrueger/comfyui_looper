@@ -5,18 +5,24 @@ import shutil
 import time
 import tqdm
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any, Optional
 from dataclasses import fields
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
 from image_processing.animator import make_animation
-from interactive.loop_state import LoopState, LoopStatus, RestartRequest
+from image_processing.morph import INSTANT_EFFECTS, MorphStep, check_morph, hold_on, pull_toward
+from interactive.loop_state import LoopState, LoopStatus, RestartRequest, set_workflow_field
 from utils.comfyui_client import is_connection_error
 from utils.json_spec import SettingsManager, default_seed, LoopSettings
-from image_processing.transforms import load_image_with_transforms, AutomaticTransformParams
+from image_processing.transforms import (
+    AutomaticTransformParams, Transform, get_elaborated_transform_values, load_image_with_transforms, resolve_img_path
+)
 from utils.image_store import FilesystemImageStore, ImageStore, ZipImageStore
 from utils.util import LOG_BASENAME, LOOP_IMG, get_log_filename, get_loop_img_filename
+
+if TYPE_CHECKING:
+    from supervisor.supervisor import Supervisor
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +30,7 @@ RECONNECT_BACKOFF_SECS = 10
 RECONNECT_MAX_BACKOFF_SECS = 60
 UNATTENDED_GIVE_UP_SECS = 30 * 60
 COMMAND_POLL_SECS = 0.25
+SETTINGS_KEY = 'looper_settings'    # where a PNG has the settings it was made with
 
 class WorkflowEngine:
     """
@@ -32,6 +39,11 @@ class WorkflowEngine:
     
     NAME = None
     DEFAULT_SETTING_DICT = {}
+
+    # Denoise for a morph: enough to reach the new scene in one step, and enough to make one picture
+    # out of a mixture of two without losing either
+    MORPH_DESTINATION_DENOISE = 0.85
+    MORPH_DENOISE = 0.5
 
     @classmethod
     def get_name(cls):
@@ -107,7 +119,7 @@ def save_frame(
 
     settings_json = loopsettings.to_json(indent=4)
     pnginfo = PngInfo()
-    pnginfo.add_text(key='looper_settings', value=settings_json, zip=False)
+    pnginfo.add_text(key=SETTINGS_KEY, value=settings_json, zip=False)
 
     os.makedirs(os.path.dirname(loop_img_path) or '.', exist_ok=True)
     image.save(loop_img_path, pnginfo=pnginfo, compress_level=0)
@@ -127,11 +139,15 @@ def open_run(
     animation_params: dict[str, str],
     use_zip: bool,
     loop_img_path: str = LOOP_IMG,
+    morph: int | None = None,
 ) -> tuple[LoopState, ImageStore]:
     """
     Set up the folder of a new run: a copy of the workflow, which will also hold any changes made
-    along the way, and the starting image, if there is one.
+    along the way, and the starting image, if there is one. `morph` is the number of images over
+    which one scene turns into the next, for scenes that do not say it themselves.
     """
+    if morph is not None:
+        check_morph(morph)
 
     sm = SettingsManager(json_file, animation_params)
     sm.validate()
@@ -140,6 +156,14 @@ def open_run(
     workflow_copy = os.path.join(output_folder, os.path.basename(json_file))
     if not (os.path.exists(workflow_copy) and os.path.samefile(json_file, workflow_copy)):
         shutil.copy2(json_file, workflow_copy)
+    if morph is not None:
+        # Keep it with the run, so that it is the same when the run is opened again
+        json_file = workflow_copy
+        set_workflow_field(json_file, 'morph', morph)
+        sm = SettingsManager(json_file, animation_params)
+
+    if input_img is None and (picture := sm.workflow.all_settings[0].picture):
+        input_img = resolve_img_path(picture)
 
     image_store = ZipImageStore(output_folder) if use_zip else FilesystemImageStore(output_folder)
     os.makedirs(os.path.dirname(loop_img_path), exist_ok=True)
@@ -157,6 +181,49 @@ def open_run(
 def open_log(output_folder: str) -> IO[str]:
     return open(os.path.join(output_folder, get_log_filename(LOG_BASENAME)), 'a', encoding='utf-8')
 
+def _draw_destination(engine: WorkflowEngine, morph: MorphStep, state: LoopState, image_store: ImageStore) -> str:
+    """
+    Draw the picture that a morph leads to: the last image before it, turned into the new scene in
+    one step. Returns where it is kept, in the run folder.
+    """
+    settings = state.get_frame_settings(morph.start)
+    engine.apply_defaults(settings)
+    settings.denoise_amt = engine.MORPH_DESTINATION_DENOISE
+    settings.transforms = []
+    settings.seed = default_seed()
+    before = image_store.read_image(get_loop_img_filename(morph.start)).convert('RGB')
+    destination = engine.compute_iteration(before, settings)
+
+    # Earlier ones are kept, since a take may come back
+    folder = Path(state.get_output_folder())
+    (folder / 'morphs').mkdir(exist_ok=True)
+    name, number = f'morphs/{morph.start + 1:06}.png', 1
+    while (folder / name).exists():
+        number += 1
+        name = f'morphs/{morph.start + 1:06}-{number}.png'
+    destination.save(folder / name, compress_level=1)
+    return name
+
+def _find_picture(engine: WorkflowEngine, iter: int, state: LoopState, image_store: ImageStore) -> Optional[str]:
+    """
+    Where the picture is that the scene leads to and then holds on to: given in the workflow, or
+    drawn for its morph. Every image notes it for the next one. None for a scene that just starts.
+    """
+    start = state.get_picture_start(iter)
+    if given := state.get_given_picture(start):
+        return given
+    if iter > start:
+        noted = json.loads(image_store.read_image(get_loop_img_filename(iter)).info.get(SETTINGS_KEY, '{}')).get('picture')
+        if noted:
+            return noted
+    morph = state.get_morph(iter)
+    return _draw_destination(engine, morph, state, image_store) if morph is not None else None
+
+def _open_picture(name: str, state: LoopState) -> Image.Image:
+    in_run = os.path.join(state.get_output_folder(), name)
+    with Image.open(in_run if os.path.exists(in_run) else resolve_img_path(name)) as picture:
+        return picture.convert('RGB')
+
 def _run_iteration(
     engine: WorkflowEngine,
     iter: int,
@@ -173,9 +240,12 @@ def _run_iteration(
     """
     loopsettings = state.begin_frame(iter)
 
-    # First iteration with no input image: force full denoise (txt2img)
+    loopsettings.picture = _find_picture(engine, iter, state, image_store)
     if iter == 0 and not state.has_input_image():
-        loopsettings.denoise_amt = 1.0
+        if loopsettings.picture:
+            _open_picture(loopsettings.picture, state).save(loop_img_path, compress_level=0)
+        else:
+            loopsettings.denoise_amt = 1.0      # draw it from nothing
 
     # A seed set in the workflow is for the first frame of its section. Every other frame gets a
     # new one, because feeding an image back through the same noise again and again burns that
@@ -189,11 +259,28 @@ def _run_iteration(
         n=iter, offset=loopsettings.offset, total_n=state.get_total_iterations(),
         wavefile=state.get_settings_manager().get_wavefile()
     )
-    image, loopsettings.transforms = load_image_with_transforms(
+    morph = state.get_morph(iter)
+    loopsettings.transforms = get_elaborated_transform_values(loopsettings.transforms, auto_params)
+    image, _ = load_image_with_transforms(
         image_path=loop_img_path,
-        transforms=loopsettings.transforms,
+        transforms=[t for t in loopsettings.transforms if morph is None or t['name'] not in INSTANT_EFFECTS],
         auto_params=auto_params
     )
+
+    if morph is not None:
+        destination = _open_picture(loopsettings.picture, state)
+        # It goes through the effects of the scene too, or they would hit it all at once afterwards
+        destination = Transform.apply_transformations(destination, loopsettings.transforms, auto_params)
+        image = pull_toward(image, destination, morph.step, morph.length, seed=morph.start)
+        if 'denoise_amt' not in state.get_overridden_frames().get(iter, []):
+            loopsettings.denoise_amt = engine.MORPH_DENOISE
+
+    elif loopsettings.hold:
+        start = state.get_picture_start(iter)
+        if loopsettings.picture:
+            image = hold_on(image, _open_picture(loopsettings.picture, state), loopsettings.hold)
+        elif iter > start:      # it just started, so its first image is what it looks like
+            image = hold_on(image, image_store.read_image(get_loop_img_filename(start + 1)), loopsettings.hold)
 
     result_image = engine.compute_iteration(image, loopsettings)
     if not state.end_frame(keep_if_paused=rerolling):
@@ -264,6 +351,43 @@ def _restart(
     log_file.flush()
     return redo_iter
 
+def _restore(
+    request: RestartRequest,
+    loop_img_path: str,
+    log_file: IO[str],
+    state: LoopState,
+    image_store: ImageStore,
+) -> int:
+    """
+    Bring back the images of a take. The ones they replace become the newest take. Returns the
+    iteration to run next. Raises OSError if that is not possible: no image is lost, but the run
+    may then end at the last image before the take.
+    """
+    folder = Path(state.get_output_folder()) / 'takes' / f'{request.restore_take:03}'
+    images = sorted(p.name for p in folder.glob('*.png'))
+    if not images:
+        raise FileNotFoundError(f"take {request.restore_take} has no images")
+
+    replaced = _archive_take(image_store, state, request.image, request.overrides_before)
+    latest = request.image - 1
+    try:
+        for name in images:
+            image_store.import_from_path(str(folder / name), name)
+            latest += 1
+        image_store.copy_image_to_path(images[-1], loop_img_path)
+    finally:
+        state.clear_timestamps_from(request.image - 1)
+        state.clear_settings_from(request.image - 1)
+        state.set_latest_image_index(latest)
+        state.set_current_iteration(latest)
+    shutil.rmtree(folder)
+
+    state.events.add('restore', image=request.image, restored=request.restore_take, images=len(images),
+                     take=replaced.get('take'), **request.details)
+    log_file.write(f"[RESTORED take {request.restore_take}: images {request.image} to {latest}]\n")
+    log_file.flush()
+    return latest
+
 def _wait_unless_commanded(state: LoopState, seconds: float):
     """Sleep, but return early if a stop, restart or pause comes in."""
     deadline = time.monotonic() + seconds
@@ -280,6 +404,7 @@ def looper_main(
     image_store: ImageStore,
     start_iter: int = 0,
     unattended: bool = False,
+    supervisor: 'Supervisor | None' = None,
 ):
     """
     Make every image of a run, then the animation.
@@ -287,6 +412,9 @@ def looper_main(
     Normally someone is there to control the loop through `state`. It then waits for commands
     once it is done, and pauses on errors so that they can be fixed. With `unattended` it returns
     when it is done and raises errors.
+
+    A `supervisor` gets to look at the images between iterations, and controls the loop through
+    `state` like anyone else.
     """
     sm = state.get_settings_manager()
     for warning in sm.get_warnings():
@@ -314,19 +442,34 @@ def looper_main(
         while not state.is_stop_requested():
             request = state.get_and_clear_restart_request()
             if request is not None:
+                restoring = request.restore_take is not None
                 try:
-                    iter = _restart(request, engine, loop_img_path, log_file, state, image_store)
+                    if restoring:
+                        iter = _restore(request, loop_img_path, log_file, state, image_store)
+                    else:
+                        iter = _restart(request, engine, loop_img_path, log_file, state, image_store)
                 except OSError as e:
-                    # All images are still there, so the run can carry on from where it was
-                    report_problem(f"Cannot restart from image {request.image}: {e}", request.image)
+                    # No image is lost, so the run can carry on
+                    what = f"bring back take {request.restore_take}" if restoring else f"restart from image {request.image}"
+                    report_problem(f"Cannot {what}: {e}", request.image)
+                    if restoring:
+                        iter = state.get_latest_image_index()
                     state.pause()
                     continue
-                rerolling, finished = True, False
+                rerolling, finished = not restoring, False
                 backoff = RECONNECT_BACKOFF_SECS
+
+            # The supervisor looks before the next image is made from this one, also at the very
+            # last. True means that there is something new to act on, from it or from the user.
+            if supervisor is not None and not finished and state.get_status() == LoopStatus.RUNNING:
+                if supervisor.review(iter):
+                    continue
 
             if iter >= total_iter:
                 if not finished:
                     finished = True
+                    if supervisor is not None:
+                        supervisor.close()
                     state.set_status(LoopStatus.COMPLETED)
                     state.events.add('complete')
                     if animation_file is not None:
@@ -394,6 +537,8 @@ def looper_main(
         raise
     finally:
         progress.close()
+        if supervisor is not None:
+            supervisor.close()
 
 def _write_animation(image_store: ImageStore, output_path: str, animation_type: str, animation_params: dict[str, str]):
     anim_folder, needs_cleanup = image_store.get_paths_for_animation()

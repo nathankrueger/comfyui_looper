@@ -4,7 +4,6 @@ import warnings
 from typing import Any, Optional
 from dataclasses import dataclass, field, fields
 from dataclasses_json import dataclass_json
-from copy import deepcopy
 
 try:
     import folder_paths
@@ -12,8 +11,9 @@ try:
 except ImportError:
     HAS_FOLDER_PATHS = False
 
-from image_processing.transforms import Transform, AutomaticTransformParams, get_elaborated_transform_values
+from image_processing.transforms import Transform, AutomaticTransformParams, get_elaborated_transform_values, resolve_img_path
 from image_processing.animator import get_animation_param_value
+from image_processing.morph import check_morph
 from utils.simple_expr_eval import SimpleExprEval
 from utils.fft import WaveFile
 
@@ -92,6 +92,14 @@ class LoopSettings:
     # model never sees it. Read it with SettingsManager.get_goal(), which knows the default.
     goal: Optional[str] = None
 
+    # Over how many images the scene before turns into this one. Without it, the workflow's own
+    # `morph` counts. 0 lets the scene just start.
+    morph: Optional[int] = None
+
+    # What this scene should look like: an image that it turns into and then holds on to. Without
+    # one, the model draws it. In the settings of a finished image: the one it was made with.
+    picture: Optional[str] = None
+
     # all of these have empty defaults -- they will grab the value from the previous LoopSettings, if available
     seed: int = field(default_factory=default_seed)
     checkpoint: Optional[str | EmptyObject] = field(default_factory=empty_object_factory)
@@ -100,6 +108,8 @@ class LoopSettings:
     denoise_steps: Optional[int | str | EmptyObject] = field(default_factory=empty_object_factory)
     denoise_amt: Optional[float | str | EmptyObject] = field(default_factory=empty_object_factory)
     cfg: Optional[float | str | EmptyObject] = field(default_factory=empty_object_factory)
+    # How much of the picture that the scene began with goes back into every image, from 0 to 1
+    hold: Optional[float | str | EmptyObject] = field(default_factory=empty_object_factory)
     canny: Optional[Canny | EmptyObject] = field(default_factory=empty_object_factory)
     clip: list[str | None] = field(default_factory=empty_list_factory)
     con_deltas: list[ConDelta | None]  = field(default_factory=empty_list_factory)
@@ -113,6 +123,13 @@ class LoopSettings:
 
     def validate(self):
         assert self.goal is None or self.goal.strip(), "goal must not be empty"
+        if self.morph is not None:
+            check_morph(self.morph)
+
+        if self.picture is not None:
+            assert os.path.isfile(resolve_img_path(self.picture)), f"there is no picture {self.picture}"
+        if self.hold is not None and self.hold != EMPTY_OBJECT and not isinstance(self.hold, str):
+            assert isinstance(self.hold, (int, float)) and 0 <= self.hold <= 1, "hold must be a number from 0 to 1"
 
         # transforms
         transform_params = [tdict for tdict in self.transforms if tdict is not None]
@@ -163,7 +180,7 @@ def deserialize_override_value(key: str, value: Any) -> Any:
     return getattr(result, key)
 
 
-def _normalize_overrides(raw: Optional[dict]) -> Optional[dict[int, dict[str, Any]]]:
+def normalize_overrides(raw: Optional[dict]) -> Optional[dict[int, dict[str, Any]]]:
     """Convert raw JSON overrides (string keys, raw values) to int keys and typed values."""
     if raw is None:
         return None
@@ -178,6 +195,7 @@ def _normalize_overrides(raw: Optional[dict]) -> Optional[dict[int, dict[str, An
 class Workflow:
     all_settings: list[LoopSettings]
     version: int = CURRENT_WORKFLOW_VERSION
+    morph: Optional[int] = None     # for every scene that does not say otherwise. None is the same as 0.
 
     # Changes made during a run, by iteration: to that one, or from there to the end of its scene
     frame_overrides: Optional[dict[int, dict[str, Any]]] = None
@@ -186,12 +204,12 @@ class Workflow:
     formula_overrides: Optional[dict[int, dict[str, Any]]] = None
 
     def __post_init__(self):
-        self.frame_overrides = _normalize_overrides(self.frame_overrides)
-        self.scene_overrides = _normalize_overrides(self.scene_overrides)
+        self.frame_overrides = normalize_overrides(self.frame_overrides)
+        self.scene_overrides = normalize_overrides(self.scene_overrides)
         if self.formula_overrides:
             older = {
                 sum(ls.loop_iterations for ls in self.all_settings[:scene]): changes
-                for scene, changes in _normalize_overrides(self.formula_overrides).items()
+                for scene, changes in normalize_overrides(self.formula_overrides).items()
                 if scene < len(self.all_settings)
             }
             self.scene_overrides = {**older, **(self.scene_overrides or {})}
@@ -211,6 +229,7 @@ class SettingsManager:
         'loras',
         'canny',
         'cfg',
+        'hold',
     }
 
     def __init__(self, workflow_json_path: str, animation_params: dict[str, str]):
@@ -243,6 +262,7 @@ class SettingsManager:
         return self.wavefile
 
     def validate(self):
+        check_morph(self.workflow.morph or 0)
         for ls in self.workflow.all_settings:
             ls.validate()
 
@@ -366,39 +386,28 @@ class SettingsManager:
         # pass through
         return setting_val
 
+    def find_setting(self, setting_name: str, iter: int) -> Any:
+        """
+        A setting as written, expressions and all: from the scene that the iteration is in or, if
+        it does not say, from the nearest earlier scene that does.
+        """
+
+        setting_idx = self.get_loopsettings_for_iter(iter)[0]
+        for loopsetting in reversed(self.workflow.all_settings[:setting_idx + 1]):
+            setting_val = getattr(loopsetting, setting_name)
+            if not SettingsManager.should_infer_setting(setting_val):
+                return setting_val
+        # nobody ever set it
+        return [] if setting_val == EMPTY_LIST else None
+
     def get_setting_for_iter(self, setting_name: str, iter: int) -> Any:
         """
-        Search backwards for the last valid setting from a previous LoopSettings
+        The value of a setting at an iteration. An inherited expression uses the offset of the
+        scene that inherits it.
         """
 
-        setting_idx, loopsetting = self.get_loopsettings_for_iter(iter)
-        setting_val = loopsetting.__getattribute__(setting_name)
-
-        if SettingsManager.should_infer_setting(setting_val):
-            setting_idx -= 1
-            while setting_idx >= 0:
-                prev_loopsetting = self.workflow.all_settings[setting_idx]
-                prev_setting_val = prev_loopsetting.__getattribute__(setting_name)
-                if prev_setting_val is None:
-                    # setting explicity disabled
-                    return None
-                elif prev_setting_val != EMPTY_LIST and prev_setting_val != EMPTY_DICT and prev_setting_val != EMPTY_OBJECT:
-                    # infer & evaluate the setting value for the current iteration
-                    # use the correct offset for the current loopsetting
-                    prev_loopsetting = deepcopy(prev_loopsetting)
-                    prev_loopsetting.offset = loopsetting.offset
-                    return self.eval_expressions(iter, setting_name, prev_setting_val, prev_loopsetting)
-                setting_idx -= 1
-            if setting_val == EMPTY_LIST:
-                return []
-            elif setting_val == EMPTY_DICT:
-                return {}
-            elif setting_val == EMPTY_OBJECT:
-                return None
-            else:
-                return None
-        else:
-            return self.eval_expressions(iter, setting_name, setting_val, loopsetting)
+        loopsetting = self.get_loopsettings_for_iter(iter)[1]
+        return self.eval_expressions(iter, setting_name, self.find_setting(setting_name, iter), loopsetting)
 
     def get_elaborated_loopsettings_for_iter(self, iter:int) -> LoopSettings:
         """
@@ -459,7 +468,7 @@ def parse_overrides(sm: SettingsManager, iter: int, raw: dict[str, Any], for_sec
 
             for i in check_iters:
                 evaluated = sm.eval_expressions(i, name, value, section)
-                if name in ('denoise_amt', 'denoise_steps', 'cfg', 'seed'):
+                if name in ('denoise_amt', 'denoise_steps', 'cfg', 'hold', 'seed'):
                     assert isinstance(evaluated, (int, float)) and not isinstance(evaluated, bool), \
                         f"must be a number, got {evaluated!r}"
                 if name == 'transforms':

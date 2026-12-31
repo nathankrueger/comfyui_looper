@@ -4,15 +4,29 @@ import re
 import threading
 from typing import Optional
 
+from image_processing.morph import check_morph
 from interactive.loop_state import LoopState
 from workflow.engine_factory import create_workflow
 from workflow.looper_workflow import looper_main, open_log, open_run
+from supervisor.rehearsal import Rehearsal, shorten
+from supervisor.judge import Judge, JudgeConfig
+from supervisor.supervisor import Options, Supervisor
 from utils.json_spec import SettingsManager
 from utils.comfyui_client import ComfyUIClient
 from utils.image_store import ImageStore, FilesystemImageStore, ZipImageStore
 from utils.util import LOOP_IMG, PROJECT_ROOT, get_default_output_folder, get_loop_img_filename
 
 logger = logging.getLogger(__name__)
+
+
+def create_supervisor(config: Optional[JudgeConfig], comfyui: ComfyUIClient, workflow_type: str,
+                      loop_state: LoopState, image_store: ImageStore, rehearsal_of: Optional[str] = None) -> Optional[Supervisor]:
+    """A supervisor that is still off, or None if there is no judge. In a rehearsal, one that tunes the workflow."""
+    if config is None:
+        return None
+    # The trimmed Muse and SDXL fit on a 24 GB card together. SD3.5 and Flux need all of it.
+    judge = Judge(config, comfyui, share=workflow_type == 'sdxl')
+    return Rehearsal(loop_state, image_store, judge, rehearsal_of) if rehearsal_of else Supervisor(loop_state, image_store, judge)
 
 
 class AppState:
@@ -27,6 +41,7 @@ class AppState:
         animation_filename: Optional[str],
         animation_params: dict,
         use_zip: bool = False,
+        judge_config: Optional[JudgeConfig] = None,
     ):
         self._workflow_type = workflow_type
         self._input_img = input_img
@@ -35,6 +50,7 @@ class AppState:
         self._animation_params = animation_params
         self._client = ComfyUIClient(comfyui_url)
         self._use_zip = use_zip
+        self._judge_config = judge_config
 
         self._lock = threading.Lock()
         self._loop_state: Optional[LoopState] = None
@@ -42,9 +58,19 @@ class AppState:
         self._current_json_file: Optional[str] = None
         self._current_output_folder: Optional[str] = None
         self._image_store: Optional[ImageStore] = None
+        self._supervisor: Optional[Supervisor] = None
 
-    def start_loop(self, json_file: str, output_folder: Optional[str] = None, input_img: Optional[str] = None) -> dict:
+    def get_judge_name(self) -> Optional[str]:
+        """Who can supervise runs here, if anyone."""
+        return self._judge_config.name if self._judge_config else None
+
+    def start_loop(self, json_file: str, output_folder: Optional[str] = None, input_img: Optional[str] = None,
+                   supervise: Optional[dict] = None, morph: Optional[int] = None, rehearse: bool = False) -> dict:
         """Start a new loop session. Raises if a loop is already running.
+
+        supervise starts the supervisor too, with these options ({} for the defaults).
+        morph is the number of images over which a scene turns into the next, if not the workflow's own.
+        rehearse plays every scene in short, for the supervisor to tune. It writes a new workflow.
 
         input_img overrides the CLI-provided input image:
           - None  → use CLI default (self._input_img)
@@ -56,7 +82,7 @@ class AppState:
                 raise RuntimeError("A loop is already running. Stop it first.")
 
             if output_folder is None:
-                output_folder = get_default_output_folder(json_file)
+                output_folder = get_default_output_folder(json_file) + ('_rehearsal' if rehearse else '')
 
             output_folder = os.path.abspath(output_folder)
 
@@ -66,10 +92,28 @@ class AppState:
             else:
                 effective_input_img = self._input_img
 
+            if rehearse and supervise is None:
+                supervise = {}
+            if supervise is not None:
+                if self._judge_config is None:
+                    raise ValueError("Nobody is set up to supervise. See supervisor.example.json.")
+                Options(**supervise)    # complain about bad options before anything is created
+
+            if morph is not None:
+                check_morph(morph)
+
+            rehearsal_of = None
+            if rehearse:
+                rehearsal_of, json_file = json_file, shorten(json_file, output_folder, morph)
+
             engine = create_workflow(self._workflow_type, self._client)
             loop_state, self._image_store = open_run(
-                engine, json_file, output_folder, effective_input_img, self._animation_params, self._use_zip)
-            self._launch(engine, json_file, output_folder, loop_state, self._image_store)
+                engine, json_file, output_folder, effective_input_img, self._animation_params, self._use_zip, morph=morph)
+            supervisor = create_supervisor(
+                self._judge_config, self._client, self._workflow_type, loop_state, self._image_store, rehearsal_of)
+            if supervise is not None:
+                supervisor.start(supervisor.with_defaults(supervise), by='person')
+            self._launch(engine, json_file, output_folder, loop_state, self._image_store, supervisor)
 
             return {
                 'json_file': json_file,
@@ -78,7 +122,7 @@ class AppState:
             }
 
     def _launch(self, engine, json_file: str, output_folder: str, loop_state: LoopState,
-                image_store: ImageStore, start_iter: int = 0):
+                image_store: ImageStore, supervisor: Optional[Supervisor], start_iter: int = 0):
         """Open the log and run the loop on a background thread. Call with the lock held."""
         log_file = open_log(output_folder)
         if start_iter > 0:
@@ -96,6 +140,7 @@ class AppState:
                     state=loop_state,
                     image_store=image_store,
                     start_iter=start_iter,
+                    supervisor=supervisor,
                 )
             except Exception as e:
                 logger.error("Loop thread error: %s", e, exc_info=True)
@@ -103,6 +148,7 @@ class AppState:
                 log_file.close()
 
         self._loop_state = loop_state
+        self._supervisor = supervisor
         self._current_json_file = json_file
         self._current_output_folder = output_folder
         self._loop_thread = threading.Thread(target=run_loop, daemon=True)
@@ -176,7 +222,11 @@ class AppState:
             loop_state.init_pre_elaborated(sm, json_file)
             loop_state.events.add('reopen', image=start_iter + 1)
 
-            self._launch(engine, json_file, output_folder, loop_state, image_store, start_iter=start_iter)
+            supervisor = create_supervisor(
+                self._judge_config, self._client, self._workflow_type, loop_state, image_store)
+            if supervisor is not None:
+                supervisor.continue_from_log()
+            self._launch(engine, json_file, output_folder, loop_state, image_store, supervisor, start_iter=start_iter)
 
             return {
                 'json_file': json_file,
@@ -212,6 +262,7 @@ class AppState:
             self._current_json_file = None
             self._current_output_folder = None
             self._image_store = None
+            self._supervisor = None
 
     def is_loop_running(self) -> bool:
         with self._lock:
@@ -224,6 +275,10 @@ class AppState:
     def get_loop_state(self) -> Optional[LoopState]:
         with self._lock:
             return self._loop_state
+
+    def get_supervisor(self) -> Optional[Supervisor]:
+        with self._lock:
+            return self._supervisor
 
     def get_current_json_file(self) -> Optional[str]:
         with self._lock:

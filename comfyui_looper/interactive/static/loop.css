@@ -14,7 +14,9 @@ main { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 380px; }
 
 /* Picture */
 .stage { padding: 20px; display: flex; flex-direction: column; gap: 16px; min-width: 0; }
-#picture { flex: 1; display: grid; place-items: center; min-height: 200px; }
+#picture { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr); place-items: center; min-height: 200px; }
+.stage > :not(#picture) { flex-shrink: 0; }
+#picture:has(.sized) { flex-shrink: 0; flex-basis: auto; }     /* a size the user chose pushes the controls down */
 #image-wrapper { position: relative; max-width: 100%; }
 #main-image { display: block; max-width: 100%; border-radius: 4px; }
 #image-wrapper.sized #main-image { width: 100%; max-height: none; }
@@ -38,9 +40,25 @@ main { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 380px; }
 #timeline-scenes > .current { color: var(--text); background: linear-gradient(90deg, var(--accent-soft) var(--made, 0%), #1b1b1f var(--made, 0%)), #2a2a2f; }
 #timeline-scenes > .changed::after { content: "changed"; margin-left: 8px; color: var(--accent); font-size: 11px; }
 #playhead {
-    position: absolute; top: -4px; height: 46px; width: 4px; margin-left: -2px;
+    position: absolute; bottom: 3px; height: 46px; width: 4px; margin-left: -2px;
     background: var(--accent); border-radius: 2px; pointer-events: none; box-shadow: 0 0 0 2px var(--bg);
 }
+#timeline-scores { position: relative; height: 34px; margin-bottom: 7px; border-bottom: 1px solid var(--line); }
+#timeline-scores svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+#timeline-scores polyline { fill: none; stroke: var(--muted); stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+#timeline-scores .points span { position: absolute; width: 8px; height: 8px; margin: -4px; border-radius: 50%; background: var(--text); box-shadow: 0 0 0 2px var(--bg); }
+#timeline-scores .points .low { background: var(--bad); }
+#timeline-scores .caption { position: absolute; right: 0; bottom: 4px; font-size: 11px; line-height: 1; color: var(--muted); }
+
+/* The supervisor. One line of fixed height, so that its words never move the picture. */
+#watcher { display: flex; align-items: center; gap: 9px; height: 30px; }
+#watcher .dot, #tab-watcher .dot { flex: none; width: 9px; height: 9px; border-radius: 50%; background: var(--muted); }
+#watcher.watching .dot { background: var(--good); }
+#watcher.judging .dot { background: var(--done); }
+#watcher.correcting .dot, #watcher.standing_by .dot { background: var(--wait); }
+#watcher.waiting .dot, #watcher.unavailable .dot { background: var(--bad); }
+#watcher-text { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; text-align: left; font-weight: 400; color: var(--muted); text-decoration: none; }
+#watcher-text b { font-weight: 600; color: var(--text); }
 #timeline-marks span { position: absolute; bottom: 0; width: 3px; height: 5px; border-radius: 1px; background: var(--accent); }
 /* an arrow pointing back */
 #timeline-marks .restart { width: 7px; height: 7px; bottom: -1px; margin-left: -3px; border-radius: 0; background: var(--text); clip-path: polygon(100% 0, 0 50%, 100% 100%); }
@@ -119,12 +137,23 @@ summary { cursor: pointer; color: var(--muted); }
 button.link { min-height: 0; padding: 0; background: none; font-weight: 600; text-align: left; white-space: normal; text-decoration: underline; text-underline-offset: 3px; text-decoration-color: var(--muted); }
 
 /* History */
-#history { list-style: none; display: grid; gap: 14px; }
+#history, #checks { list-style: none; display: grid; gap: 14px; }
+#watcher-about { color: var(--muted); margin-bottom: 18px; }
+#watcher-form { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 10px 16px; align-items: center; }
+#watcher-form > label { color: var(--muted); }
+#watcher-form select { width: 100%; }
+#watcher-form .primary { grid-column: 1 / -1; justify-self: end; }
+#watcher-message { margin-top: 10px; }
+#tab-watcher h2 { font-size: 13px; margin: 22px 0 10px; }
+#checks { gap: 10px; font-variant-numeric: tabular-nums; }
+#checks .low { color: var(--bad); }
+#checks .detail { color: var(--muted); font-size: 13px; }
 #history li { padding-left: 14px; border-left: 3px solid var(--line); overflow-wrap: anywhere; }
 #history .link { text-decoration: none; }
 #history .link:hover { background: none; text-decoration: underline; }
 #history .restart { border-color: var(--text); }
-#history .problem { border-color: var(--bad); }
+#history .problem, #history .gave_up { border-color: var(--bad); }
+#history .recovered { border-color: var(--good); }
 #history .change { border-color: var(--accent); }
 #history .when, #history .detail { color: var(--muted); font-size: 13px; font-variant-numeric: tabular-nums; }
 

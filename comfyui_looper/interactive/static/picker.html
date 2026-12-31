@@ -38,6 +38,11 @@
                 <h1>Workflows</h1>
                 <button id="btn-new">New workflow</button>
             </div>
+            <div id="run-options">
+                <label title="0 lets the next scene start at once, with the denoise that the workflow gives it">Morph from scene to scene over
+                    <input type="number" id="morph" min="0" max="100" value="8"> images</label>
+                <label id="supervise-row" hidden><input type="checkbox" id="supervise"> <span></span></label>
+            </div>
             <div id="workflow-list" class="empty">Loading workflows</div>
         </section>
 
