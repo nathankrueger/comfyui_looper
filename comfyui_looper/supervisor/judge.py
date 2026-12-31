@@ -78,6 +78,29 @@ def make_sheet(images: list[tuple[int, Image.Image]], columns: int = 3) -> Image
     return sheet
 
 
+def make_look_sheet(images: list[tuple[int, Image.Image]]) -> Image.Image:
+    """The last image large enough to see a face in, and the ones before it small, in a row underneath."""
+    number, last = images[-1]
+    width, height = last.size
+    big = (2 * TILE_WIDTH, round(2 * TILE_WIDTH * height / width))
+    earlier = images[:-1]
+    small = (big[0] // max(len(earlier), 1), round(big[0] // max(len(earlier), 1) * height / width))
+    sheet = Image.new('RGB', (big[0], big[1] + (small[1] if earlier else 0)))
+    font = ImageFont.load_default(size=24)
+
+    def tile(image: Image.Image, size: tuple[int, int], number: int) -> Image.Image:
+        image = image.convert('RGB').resize(size, Image.Resampling.BOX)
+        draw = ImageDraw.Draw(image)
+        draw.rectangle((0, 0, 92, 32), fill='black')
+        draw.text((6, 2), f'#{number}', fill='white', font=font)
+        return image
+
+    sheet.paste(tile(last, big, number), (0, 0))
+    for i, (n, image) in enumerate(earlier):
+        sheet.paste(tile(image, small, n), (i * small[0], big[1]))
+    return sheet
+
+
 class Judge:
     """
     Asks a vision model about images. The model and the image model use the same card, so there is

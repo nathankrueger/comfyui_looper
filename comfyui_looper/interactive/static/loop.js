@@ -304,9 +304,9 @@ function drawWatcher() {
     const model = watcher.name[0].toUpperCase() + watcher.name.slice(1);
     $('watcher-about').textContent = (rehearsal
         ? `This is a rehearsal: every scene is played in short. The ${AI_NAME} approves the picture that a scene grows out of, plays the scene, changes what is weak and keeps the best try. The result is saved as a new workflow for the long run. `
-        : `The ${AI_NAME} looks at the newest images and scores how well they show the goal of their scene. When a scene falls apart, it goes back to the last good image, changes something and tries again. `)
+        : `The ${AI_NAME} judges the picture each scene grows out of${watcher.first_look ? '' : ' (turned off below)'}, then looks at the newest images and scores how well they show the goal of their scene. When a scene falls apart, it goes back to the last good image, changes something and tries again. `)
         + `If you change a setting or reroll, it stands by until you hand the run back. It sees through the ${model} model.`;
-    for (const option of ['every', 'then']) {       // a rehearsal looks at fixed points and always goes on
+    for (const option of ['every', 'then', 'first-look']) {     // a rehearsal looks at fixed points, always at the first picture, and always goes on
         const field = $('watcher-' + option);
         (field.closest('.unit') || field).hidden = document.querySelector(`label[for=watcher-${option}]`).hidden = !!rehearsal;
     }
@@ -314,6 +314,7 @@ function drawWatcher() {
     $('btn-watcher-save').disabled = over;
     if (!$('watcher-form').contains(document.activeElement)) {
         for (const option of ['every', 'tries', 'then']) $('watcher-' + option).value = watcher[option];
+        $('watcher-first-look').checked = watcher.first_look;
     }
     $('checks').replaceChildren(...scores.toReversed().map(s => el('li', {},
         el('button', { className: 'link', onclick: () => show(s.image) }, `Image ${s.image}`),
@@ -342,6 +343,7 @@ function setupWatcher() {
         e.preventDefault();
         commandWatcher({
             on: true, every: Number($('watcher-every').value), tries: Number($('watcher-tries').value), then: $('watcher-then').value,
+            first_look: $('watcher-first-look').checked,
         });
     };
 }
@@ -550,7 +552,7 @@ function drawHistory() {
                 e.reason,
                 e.event === 'check' && e.sees,
                 e.set_scene?.prompt && `New prompt: ${e.set_scene.prompt}`,
-                e.event === 'supervise' && e.on && `Every ${e.every} images, ${e.tries} tries, then ${e.then}`,
+                e.event === 'supervise' && e.on && `Every ${e.every} images, ${e.tries} tries, then ${e.then}${e.first_look === false ? ', first pictures not judged' : ''}`,
                 e.set && `Image ${e.image}: ${describeChanges(e.set)}`,
                 ...[otherThanPrompt(e.set_scene)].filter(Boolean).map(changes => `${sceneChangeLabel(e.image)}: ${describeChanges(changes)}`),
                 e.take && `${plural(e.images, 'old image')} kept in takes/${String(e.take).padStart(3, '0')}`,

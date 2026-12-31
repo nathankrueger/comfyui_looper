@@ -20,6 +20,29 @@ Measured with SDXL on the same scene, after 21 images:
 ### Rule 0b: The First Picture Decides
 What is not in the picture that a scene begins with will not appear later. Check that one before tuning anything else. `--rehearse` does that with Muse, and saves the approved picture of each scene in its `picture`.
 
+### Rule 0c: Give Every Character Its Own Material and Colors
+"Psychedelic cartoon, vivid neon colors" in every scene makes every scene purple and teal, whoever is in it. What sets scenes apart is a material and a pair of colors near the end of the prompt: `(stained glass:1.3), thick black lead lines, sapphire blue and coral`. These work with SDXL: graffiti street art, vintage jazz poster, stained glass, thick oil paint, layered paper cut art, claymation, chrome airbrush art, blacklight velvet poster.
+
+- Put scenes with opposite colors next to each other, such as crimson lava and then ice-blue paper.
+- Set the styles per scene. `SDXL-PsyAI-v4` over 0.5 pulls everything toward purple: 0.2 to 0.4 for oil, paper and glass, 0.7 for blacklight.
+- Give every scene its own movement too: a swing, a slow spiral, a ripple, a zoom toward one side.
+- Give a character two or three moments, each with its own prompt, instead of one long scene. Within a scene `hold` keeps the pose, so what changes has to come from the next moment.
+- If the background comes out plain, name three things that stand there and avoid "plain background, empty background". A weighted building or street pushes the character out, so leave those unweighted.
+
+`data/neon_hollow_parade.json` is written this way.
+
+**Minor characters by look, not name.** SDXL draws famous characters from their names (Homer, Bart, Lisa, Marge, Mr. Burns, Krusty). It does not know minor ones: "Kang and Kodos" gave a generic green alien in every attempt, and the director gave up after three corrections. Describe such a character by its shape, colors and clothes, and keep the name out or unweighted.
+
+**Upside-down characters.** A character "floating in space" often comes out upside down and then blurs. "sitting upright on top of ..." with "(upside down:1.5)" in the negative prompt fixed it (goal 6 became 9).
+
+**Faces toward the viewer.** In a 750-image run, a skateboarding character was seen from behind for a whole scene, and the director scored it 9. Put "facing the viewer, front view" right after the subject and "(from behind:1.4), back view" in the negative prompt.
+
+**Defining colors need weight.** A character whose hair is its trademark came out with the wrong hair color, because its picture was drawn out of the previous scene's colors. Weight the right color, "(blue hair:1.4)", and put the wrong one in the negative prompt.
+
+**Small groups.** A family of five on a couch gave melted faces, a misshapen baby and missing clothes. Show at most three characters per scene, and add "fully clothed" for groups.
+
+**Hold no longer draws a second face.** `hold` used to mix the scene's picture back in at its original size while the scene zoomed in. That pulled the zoom back, which kept the subject in frame, but it also laid a smaller copy of every face into each image: cartoon eyes got rings and extra pupils. Now it moves the image part of the way back to where its picture was (`PLACE` times the hold), and then mixes the picture in where the image shows it (`align()` in `morph.py`). In 30-image tests of an owl and a fox, the eyes stayed single and sharp, and the zoom settled at about 1.4 times instead of running away. Runs made before this fix show the problem in every zooming scene with hold.
+
 ### Rule 1: Minimum Denoise Threshold
 `denoise_amt` below 0.4 does basically nothing. Don't waste iterations on values that low unless you have a specific reason (e.g. a ramp-up expression that passes through low values briefly).
 

@@ -67,7 +67,7 @@ dialog form { height: 100%; display: flex; flex-direction: column; }
 #editor-message { flex: 1 1 240px; }
 
 @media (max-width: 860px) {
-    main { grid-template: "image" "workflows" "resume" / minmax(0, 1fr); padding: 20px 14px 48px; gap: 28px; }
+    main { grid-template: "image" "workflows" "resume" / minmax(0, 1fr); padding: 20px 14px 96px; gap: 28px; }      /* room to scroll clear of a floating toolbar */
     #chosen-img { max-height: 40dvh; width: auto; max-width: 100%; }
     #img-grid { grid-template-columns: repeat(auto-fill, minmax(90px, 1fr)); }
 }

@@ -2,11 +2,13 @@
 
 import json
 
+import cv2
+
 import numpy as np
 import pytest
 from PIL import Image
 
-from image_processing.morph import MorphStep, check_morph, hold_on, pull_toward
+from image_processing.morph import PLACE, MorphStep, _mix, _move_back, check_morph, hold_on, pull_toward
 from interactive.loop_state import LoopState, LoopStatus
 from tests.conftest import FakeEngine, make_test_image
 from utils.json_spec import SettingsManager, parse_overrides
@@ -57,6 +59,24 @@ class TestHoldOn:
             yellower = np.asarray(image, float) * 0.95 + np.array([12, 12, 0])
             image = hold_on(Image.fromarray(np.clip(yellower, 0, 255).astype(np.uint8)), picture, 0.25)
         assert np.abs(np.asarray(image, float).mean((0, 1)) - np.asarray(picture, float).mean((0, 1))).max() < 12
+
+    def test_fine_detail_follows_a_scene_that_zoomed_and_drifted(self):
+        """Mixed in where they were, the picture's lines drew a second face, and eyes got several pupils."""
+        rng = np.random.default_rng(3)
+        picture = Image.fromarray(rng.integers(0, 255, (24, 24, 3), dtype=np.uint8)).resize((256, 256), Image.Resampling.BICUBIC)
+        zoomed = picture.crop((40, 30, 216, 206)).resize((256, 256), Image.Resampling.BICUBIC)
+        moved = _move_back(zoomed, picture, PLACE * 0.5)
+        fine = lambda image: (lambda a: a - cv2.GaussianBlur(a, (0, 0), 4))(np.asarray(image, np.float32))
+        error = lambda image: np.abs(fine(image) - fine(moved))[24:-24, 24:-24].mean()
+        assert error(hold_on(zoomed, picture, 0.5)) < 0.7 * error(_mix(moved, picture, np.float32(0.5)))
+
+    def test_where_things_are_stays_with_the_picture(self):
+        """That pulls the zoom back: without it, the subject grows out of the frame."""
+        picture = Image.new('RGB', (256, 256), 'black')
+        picture.paste((255, 255, 255), (96, 96, 160, 160))
+        zoomed = picture.crop((64, 64, 192, 192)).resize((256, 256))
+        held = np.asarray(hold_on(zoomed, picture, 1.0).convert('L'), float)
+        assert held[:40, :40].mean() < 0.5 * np.asarray(zoomed.convert('L'), float)[:40, :40].mean() or held[:40, :40].mean() < 60
 
     def test_more_brings_back_more_and_none_changes_nothing(self):
         image, picture = _picture(1), _picture(2)

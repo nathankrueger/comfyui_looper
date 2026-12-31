@@ -446,14 +446,14 @@ def create_app(app_state: AppState) -> Flask:
 
     @app.route('/api/supervisor', methods=['POST'])
     def api_supervisor():
-        """Let the supervisor take over, or stop it: `on`, and optionally `every`, `tries` and `then`."""
+        """Let the supervisor take over, or stop it: `on`, and optionally `every`, `tries`, `then` and `first_look`."""
         supervisor = app_state.get_supervisor()
         if supervisor is None:
             return jsonify({'error': 'Nobody is set up to supervise. See supervisor.example.json.'}), 503
         data = request.get_json()
         if data.get('on'):
             try:
-                options = supervisor.with_defaults({k: data[k] for k in ('every', 'tries', 'then') if k in data})
+                options = supervisor.with_defaults({k: data[k] for k in ('every', 'tries', 'then', 'first_look') if k in data})
             except ValueError as e:
                 return jsonify({'error': str(e)}), 400
             supervisor.start(options, **_who())

@@ -99,6 +99,7 @@ Watches a run through a vision model and corrects scenes that go wrong. `docs/ai
 - **`guide.md`** — What works, as told to the judge with every rehearsal question. The long version is `.claude/skills/workflow-json/BKM.md`. Keep both in step, and this one under a page: the judge has room for 8,000 tokens.
 - **`rehearsal.py`** — `Rehearsal` is a `Supervisor` for a shortened workflow (`--rehearse`, or Rehearse on the start page). It has the judge approve the picture of each scene, plays the scene in short, lets the judge set values (`tune()` in `corrections.py`, bounds in `KNOBS`), and writes the best attempts to `data/user/<name>_tuned.json` with their pictures.
 - **Configuration**: `supervisor.json` in the project root, ignored by git. Without it there is no supervisor and the pages do not mention one. See `supervisor.example.json`.
+- **The judge lists before it scores.** It names each trait the goal mentions and whether the image has it, and the flaws it sees (`FLAWS`), and `checked_goal()` keeps its score below what that list allows. The regular check shows the newest image large (`make_look_sheet()`).
 - **The judge only scores and suggests.** Thresholds and steps are constants at the top of `supervisor.py`. The prompts were tested on labelled images, so test again after changing them.
 - **A person wins.** `LoopState.get_revision()` goes up with every change and restart. If it moved and the supervisor did not do it, it stands by until `Supervisor.start()` is called again. Its own commands carry `if_revision`, so they are refused if someone was faster.
 - **State lives in the event log.** Scores are worked out from `events.jsonl` by `scores_in()`, which follows images into takes and back.
@@ -123,7 +124,7 @@ Scenes should blend into each other. `morph` is the number of images that takes,
 
 - `_draw_destination()` in `looper_workflow.py` draws the new scene in one step from the last image before it and keeps that in `morphs/`. A morph draws it at its first image, so a reroll from there draws another.
 - `pull_toward()` mixes in the share of the destination that belongs to the step, patch by patch, and restores the contrast. The model then redraws the mixture at `engine.MORPH_DENOISE`.
-- `hold` (`hold_on()`) puts a share of the scene's picture and most of its colors back into every image after that. Without it, scenes decay within 20 images. The picture is the morph's destination, the scene's first image if there was no morph, or the one given as `picture`.
+- `hold` (`hold_on()`) puts a share of the scene's picture and most of its colors back into every image after that. Without it, scenes decay within 20 images. It first moves the image part of the way back to where the picture was, then mixes the picture in where the image shows it (`align()`). Mixed in where it was, it drew a second face, and eyes got extra pupils. The picture is the morph's destination, the scene's first image if there was no morph, or the one given as `picture`.
 - Every image notes the picture it was made with in its settings (`picture`), and the next image reads it there. So a take brings its picture back.
 - Mixing the prompts of both scenes was built, compared with the same destination and seeds, and removed: it made no difference.
 - Mixing only the prompts, or raising only the denoise, was tried and does not work.

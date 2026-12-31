@@ -5,6 +5,7 @@ goes back to where the scene was still good, changes something and tries again.
 The judge only scores and suggests. What to do about it is decided here, by fixed rules.
 """
 
+import json
 import logging
 import threading
 from pathlib import Path
@@ -16,8 +17,8 @@ import requests
 from PIL import Image
 
 from interactive.loop_state import LoopState
-from supervisor.corrections import CORRECTIONS, choose
-from supervisor.judge import Cancelled, Judge, JudgeError, make_sheet
+from supervisor.corrections import CORRECTIONS, choose, reword
+from supervisor.judge import Cancelled, Judge, JudgeError, make_look_sheet
 from utils.image_store import ImageStore
 from utils.json_spec import OverrideError, parse_overrides
 from utils.util import get_loop_img_filename
@@ -37,6 +38,9 @@ REDRAW_LIMIT = 2        # times the length of a scene that may be drawn again to
 RETRY_AFTER = 5         # images to make before asking again if there was no answer
 SHEET_IMAGES, SHEET_STEP = 6, 2
 CLOSE_UP_SIZE = 768
+PICTURES = 4                # to draw for a scene before settling for the best of them
+PICTURE_GOOD = 8            # goal and beauty of a picture that needs no other
+MIN_IMAGES = 6              # shorter scenes are cuts or flashes, with nothing to judge
 
 # Detail is the entropy of the gray picture, in bits. In two recorded runs it was 5.7 or more in
 # every healthy image, and under 5.2 in white blobs and featureless surfaces.
@@ -47,17 +51,58 @@ FURTHER_LOSS = 0.6, 0.15    # of detail, and gain of black, that is worth anothe
 # What the judge should know about tuning a loop. Keep it short: it goes along with every request.
 GUIDE = (Path(__file__).parent / 'guide.md').read_text(encoding='utf-8')
 
+# Asked only "does it match?", the judge saw yellow hair, wrote it down, and gave a blue-haired goal 8.
+# So it first goes through what the goal names, and the flaws, and the score cannot be above what that leaves.
+CHECKS = {
+    'traits': {'type': 'array', 'maxItems': 6, 'items': {
+        'type': 'object', 'additionalProperties': False, 'required': ['goal_says', 'image_shows', 'same'],
+        'properties': {'goal_says': {'type': 'string', 'maxLength': 60}, 'image_shows': {'type': 'string', 'maxLength': 60},
+                       'same': {'type': 'boolean'}}}},
+    'flaws': {'type': 'array', 'maxItems': 6, 'items': {
+        'type': 'object', 'additionalProperties': False, 'required': ['flaw', 'serious'],
+        'properties': {'flaw': {'type': 'string', 'maxLength': 100}, 'serious': {'type': 'boolean'}}}},
+}
+CHECKS_TEXT = """Before scoring, fill in traits: each thing the goal names about the subject (who it is, its colors, its hair, what it wears, holds or does), what the image shows instead, and whether that is the same. Then list every flaw you see in flaws, or none. A flaw is serious if a viewer would notice it at once and find the character wrong or ugly. Psychedelic distortion of hands, props or the background is wanted and not serious."""
+
+
+def checked_goal(answer: dict[str, Any]) -> int:
+    """The judge's goal score, but no higher than its own list of differences and flaws allows."""
+    wrong = (sum(1 for t in answer.get('traits') or [] if not t.get('same'))
+             + sum(1 for f in answer.get('flaws') or [] if f.get('serious')))
+    return min(answer['goal_match'], 10 - 2 * wrong, *([5] if wrong >= 2 else []))
+
+
+# What a person notices at once, and a judge that only asks "is it there?" does not.
+FLAWS = """Look closely at every character. These flaws are serious. Each costs goal_match 2 points, and two of them mean at most 5:
+- a face with extra eyes, extra pupils, a smeared or melted face, or a misshapen baby or child
+- the character turned away, seen from behind or only in profile, when the goal does not ask for that
+- the character's defining colors or hair wrong (a blue-haired character with yellow hair), or one character looking like another
+- missing clothes the character always wears, extra or missing limbs and fingers, a prop that is broken or unreadable (a skateboard without its wheels)
+""" + '\n' + CHECKS_TEXT
+
+PICTURE_INSTRUCTIONS = """You choose the pictures for a psychedelic animated show. Each scene grows out of one picture, which an image model (SDXL) draws from a prompt. What is not in that picture will not appear later, so it has to be right, and stunning.
+Distortion, wild colors and surreal detail are WANTED. Score the picture from 0 to 10:
+- goal_match: is everything there that the goal names? The subject counts most: a wrong one costs everything, and its wrong color 3 points. A missing thing costs 2 points. A thing in the wrong color costs 1.
+{flaws}
+- beauty: would people stop scrolling for this? Striking composition, rich setting, clean lines. 5 is ordinary, 8 is excellent, 10 is rare.
+If either is under 8, write the complete new prompt, at most 60 words, that fixes what is wrong: move what is missing toward the front and give it weight, like (big orange headphones:1.3), and drop what gets in its way. Use null if the prompt is right and only the draw was unlucky.
+avoid: a few words for what must not be in the picture, such as "(orange fur:1.4), red fur". It is added to what is avoided anyway. Use null if nothing is in the way.
+
+""".replace('{flaws}', FLAWS) + GUIDE
+
 LOOK_INSTRUCTIONS = """You supervise a psychedelic looping animation. Each frame is made by feeding the previous frame back through an image model, so problems compound.
 Distortion, wild colors, morphing and surreal detail are WANTED. Judge only two things:
 1. image_health: is the frame still rich in detail, or collapsing toward blank areas, a flat color, a formless blob, black borders creeping in, or noise?
-2. goal_match: can a viewer still recognize the scene goal's main subject?
-Both are scores from 0 (not at all) to 10 (perfectly). The first few frames after a scene starts may still look like the previous scene."""
+2. goal_match: can a viewer still recognize the scene goal's main subject, and does it look right?
+Both are scores from 0 (not at all) to 10 (perfectly). The first few frames after a scene starts may still look like the previous scene.
+""" + FLAWS
 
 LOOK_SCHEMA = {
     'type': 'object', 'additionalProperties': False,
-    'required': ['sees', 'goal_match', 'image_health', 'trend'],
+    'required': ['sees', 'traits', 'flaws', 'goal_match', 'image_health', 'trend'],
     'properties': {
         'sees': {'type': 'string', 'maxLength': 300},
+        **CHECKS,
         'goal_match': {'type': 'integer', 'minimum': 0, 'maximum': 10},
         'image_health': {'type': 'integer', 'minimum': 0, 'maximum': 10},
         'trend': {'enum': ['improving', 'steady', 'degrading']},
@@ -71,6 +116,21 @@ Corrections:
 {corrections}
 new_prompt is only for rewrite_prompt: the complete new prompt, at most 60 words. Keep names and unusual words exactly as they are, since they may switch on a style. Drop words that compete with the goal. To make words count more, put them in brackets with a number, like (red dragon:1.3). The style should stay psychedelic."""
 
+_score = {'type': 'integer', 'minimum': 0, 'maximum': 10}
+PICTURE_SCHEMA = {
+    'type': 'object', 'additionalProperties': False,
+    'required': ['sees', 'traits', 'flaws', 'wrong_or_missing', 'goal_match', 'beauty', 'why', 'prompt', 'avoid'],
+    'properties': {
+        'sees': {'type': 'string', 'maxLength': 300},
+        **CHECKS,
+        'wrong_or_missing': {'type': 'string', 'maxLength': 200},
+        'goal_match': _score, 'beauty': _score,
+        'why': {'type': 'string', 'maxLength': 300},
+        'prompt': {'type': ['string', 'null'], 'maxLength': 700},
+        'avoid': {'type': ['string', 'null'], 'maxLength': 120},
+    },
+}
+
 PROBLEMS = ['none', 'blank', 'dark_edges', 'lost_subject', 'harsh']
 
 
@@ -79,8 +139,11 @@ class Options:
     every: int = EVERY_SHARING      # images between checks
     tries: int = 3                  # corrections to try before giving up on a scene
     then: str = 'pause'             # after that: 'pause' and wait for the user, or 'continue' with the best attempt
+    first_look: bool = True         # judge the picture that each scene grows out of, and have it drawn again until it is right
 
     def __post_init__(self):
+        if not isinstance(self.first_look, bool):
+            raise ValueError("first_look must be true or false")
         for name, low, high in (('every', 3, 1000), ('tries', 1, 10)):
             value = getattr(self, name)
             if not isinstance(value, int) or isinstance(value, bool) or not low <= value <= high:
@@ -109,6 +172,25 @@ class Look:
 
     def is_lost(self, settled: bool) -> bool:
         return self.health <= HEALTH_LOST or (settled and self.goal <= GOAL_LOST)
+
+
+@dataclass
+class Picture:
+    """One picture that was drawn for a scene."""
+    look: Look
+    path: str
+    words: dict[str, str]       # what it was drawn from, as changes to the scene, or nothing
+
+    @property
+    def worth(self) -> int:
+        return 2 * self.look.goal + self.look.beauty
+
+
+@dataclass
+class FirstLook:
+    """The pictures drawn for a scene to begin with."""
+    pictures: list[Picture] = field(default_factory=list)
+    approved: bool = False                                      # one of them
 
 
 @dataclass
@@ -195,6 +277,18 @@ class Supervisor:
         self._pause_after_restore = ''
         self._accepted = 0, 0.0, 0.0                # a scene, and the detail and black that the judge did not mind in it
         self._no_answer_until = 0
+        self._scenes: dict[int, FirstLook] = {}                 # by the first image
+        self._pending: Optional[dict[str, Any]] = None          # the changes of the attempt being made
+
+    def _new_scene(self) -> FirstLook:
+        return FirstLook()
+
+    def _scene(self, first: int) -> FirstLook:
+        return self._scenes.setdefault(first, self._new_scene())
+
+    def _wants_first_look(self, image: int, first: int, last: int) -> bool:
+        return (self._options.first_look and image == first and last - first + 1 >= MIN_IMAGES
+                and not self._scene(first).approved and self._given_up != first)
 
     # --- For the user ---
 
@@ -220,7 +314,7 @@ class Supervisor:
 
     def with_defaults(self, options: dict[str, Any]) -> Options:
         """Options that leave out what should stay as it is. Raises ValueError if they make no sense."""
-        unknown = set(options) - {'every', 'tries', 'then'}
+        unknown = set(options) - set(Options.__dataclass_fields__)
         if unknown:
             raise ValueError(f"unknown option {', '.join(sorted(unknown))}")
         return replace(self._options, **options)
@@ -229,7 +323,7 @@ class Supervisor:
         """Go on supervising a run that was being supervised when it was stopped."""
         last = next((e for e in reversed(self._state.events.get()) if e['event'] == 'supervise'), None)
         if last and last['on']:
-            self._options = self.with_defaults({name: last[name] for name in ('every', 'tries', 'then')})
+            self._options = self.with_defaults({name: last[name] for name in Options.__dataclass_fields__ if name in last})
             self._on = True
             self._show('watching')
 
@@ -317,6 +411,8 @@ class Supervisor:
             return False
         if image < self._no_answer_until and image != last:
             return False
+        if self._wants_first_look(image, first, last):
+            return True
         if self._incident:
             return image >= self._incident.recheck_at
         if image == last:
@@ -377,15 +473,17 @@ class Supervisor:
     def _ask(self, image: int, first: int, last: int, cancelled: Callable[[], bool]) -> Look:
         """Score an image. If it looks lost, look closer and ask what to do, all in one visit."""
         self._judge.acquire(cancelled)
+        if self._wants_first_look(image, first, last):
+            return self._ask_about_picture(first, cancelled)
         read = lambda i: self._images.read_image(get_loop_img_filename(i))
         numbers = sorted({max(first, image - SHEET_STEP * i) for i in range(SHEET_IMAGES)})
         goal = self._goal_of(first)
         about = f'Scene goal: {goal}\nThis scene covers frames {first}-{last}. '
         answer = self._judge.ask(
-            LOOK_INSTRUCTIONS, make_sheet([(i, read(i)) for i in numbers]),
-            about + f'The sheet shows frames {numbers} in order, left to right then down. The latest is #{image}. '
+            LOOK_INSTRUCTIONS, make_look_sheet([(i, read(i)) for i in numbers]),
+            about + f'The large image is the latest frame, #{image}. Under it are frames {numbers[:-1]}, in order. '
             'Judge the latest frame, using the others for the trend.', LOOK_SCHEMA, cancelled)
-        look = Look(answer['goal_match'], answer['image_health'], answer['sees'])
+        look = Look(checked_goal(answer), answer['image_health'], answer['sees'])
         # Next to better frames, an empty one is easily scored too well
         if self._is_fine(look, image, first, last) and (self._given_up == first or not self._looks_empty(image, first)):
             return look
@@ -399,16 +497,16 @@ class Supervisor:
             close_up, about + f'This is frame #{image}.\n' + self._describe_settings(image) + self._describe_history(first),
             {
                 'type': 'object', 'additionalProperties': False,
-                'required': ['sees', 'goal_match', 'image_health', 'problem', 'correction', 'why', 'new_prompt'],
+                'required': ['sees', 'traits', 'flaws', 'goal_match', 'image_health', 'problem', 'correction', 'why', 'new_prompt'],
                 'properties': {
-                    **{name: LOOK_SCHEMA['properties'][name] for name in ('sees', 'goal_match', 'image_health')},
+                    **{name: LOOK_SCHEMA['properties'][name] for name in ('sees', 'traits', 'flaws', 'goal_match', 'image_health')},
                     'problem': {'enum': PROBLEMS},
                     'correction': {'enum': [c.name for c in possible]},
                     'why': {'type': 'string', 'maxLength': 300},
                     'new_prompt': {'type': ['string', 'null'], 'maxLength': 700},
                 },
             }, cancelled)
-        return Look(answer['goal_match'], answer['image_health'], answer['sees'], answer['problem'],
+        return Look(checked_goal(answer), answer['image_health'], answer['sees'], answer['problem'],
                     answer['correction'], answer['new_prompt'], answer['why'])
 
     def _goal_of(self, first: int) -> str:
@@ -435,6 +533,73 @@ class Supervisor:
         return ((f"Goal scores so far in this scene: {', '.join(scores)}\n" if scores else '')
                 + (f"Already tried, without lasting success: {', '.join(tried)}\n" if tried else ''))
 
+    # --- The first picture of a scene ---
+
+    def _ask_about_picture(self, first: int, cancelled: Callable[[], bool]) -> Look:
+        path = self._get_picture(first, first)
+        with Image.open(path) as picture:
+            picture = picture.convert('RGB')
+        picture.thumbnail((CLOSE_UP_SIZE, CLOSE_UP_SIZE))
+        earlier = ''.join(f'Drawn before, goal {p.look.goal}, beauty {p.look.beauty}, wrong: {p.look.weakest}. '
+                          f"Prompt: {p.words.get('prompt', 'the one the scene came with')}. Avoided: {p.words.get('neg_prompt', 'the usual')}\n" for p in self._scenes[first].pictures)
+        answer = self._judge.ask(
+            PICTURE_INSTRUCTIONS, picture,
+            f"Scene goal: {self._goal_of(first)}\nThis is the picture for the scene that starts at frame #{first}.\n"
+            f"Prompt: {self._state.find_setting('prompt', first - 1)}\n{earlier}", PICTURE_SCHEMA, cancelled)
+        return Look(checked_goal(answer), None, answer['sees'], why=answer['why'], beauty=answer['beauty'],
+                    weakest=answer['wrong_or_missing'], settings={**answer, 'path': path})
+
+    def _get_restarts(self) -> list[dict[str, Any]]:
+        return [e for e in self._state.events.get() if e['event'] == 'restart' and e.get('by') == self._name]
+
+    def _choose_picture(self, first: int, scene: FirstLook, look: Look) -> bool:
+        """Go on with a picture that is right. Otherwise have another one drawn, or take the best of them."""
+        words = {k: v for k, v in (self._pending or {}).items() if k in ('prompt', 'neg_prompt')}
+        scene.pictures.append(Picture(look, look.settings['path'], words))
+        enough = look.goal >= PICTURE_GOOD and look.beauty >= PICTURE_GOOD
+        if enough or len(scene.pictures) >= PICTURES:
+            scene.approved = True
+            best = max(reversed(scene.pictures), key=lambda p: p.worth)
+            if best is scene.pictures[-1]:
+                return False
+            return self._play(first, {**self._without_words(), **best.words}, best.path,
+                              f'Took picture {scene.pictures.index(best) + 1} of {len(scene.pictures)}: {best.look.sees}')
+        changes = {**(self._pending or {}), **reword(self._state, first - 1, look.settings)}
+        return self._play(first, changes, None, f'Picture {len(scene.pictures) + 1} of up to {PICTURES}. {look.why}')
+
+    def _without_words(self) -> dict[str, Any]:
+        return {k: v for k, v in (self._pending or {}).items() if k not in ('prompt', 'neg_prompt')}
+
+    def _play(self, first: int, changes: dict[str, Any], picture: Optional[str], reason: str) -> bool:
+        """Make a scene again with these changes to how it was written. Without a picture, another one is drawn."""
+        try:
+            parsed = parse_overrides(self._state.get_settings_manager(), first - 1,
+                                     {**changes, 'picture': picture} if picture else changes, for_section=True)
+        except OverrideError as e:
+            self._state.events.add('problem', image=first, message=f'Cannot use what {self._name} wants: {e}')
+            return False
+        base = self._state.get_overrides()
+        base['scene_overrides'] = {i: c for i, c in base['scene_overrides'].items() if int(i) != first - 1}
+        if self._state.request_restart(first, scene_overrides=parsed, instead_of=base, if_revision=self._revision, by=self._name, reason=reason):
+            self._revision = self._state.get_revision()
+            self._pending = changes
+            self._show('correcting', reason.split('. ')[0].split(': ')[0])
+        return True     # or someone else was faster, so stand by
+
+    def _get_picture(self, first: int, last: int) -> Optional[str]:
+        """Where the picture is that this attempt was drawn from, kept safe from restarts."""
+        folder = Path(self._state.get_output_folder())
+        noted = json.loads(self._state.get_settings(last - 1) or '{}').get('picture')
+        if noted:
+            return str(folder / noted) if (folder / noted).exists() else noted
+        # The first scene just starts, so its first image is the picture
+        (folder / 'morphs').mkdir(exist_ok=True)
+        number = 1
+        while (path := folder / 'morphs' / f'{first:06}-first-{number}.png').exists():
+            number += 1
+        self._images.copy_image_to_path(get_loop_img_filename(first), str(path))
+        return str(path)
+
     # --- Deciding ---
 
     def _is_fine(self, look: Look, image: int, first: int, last: int) -> bool:
@@ -450,13 +615,20 @@ class Supervisor:
 
     def _find_good_start(self, image: int, first: int) -> int:
         """The image after the last one in this scene that scored well, or at least passably, or the first of the scene."""
-        healthy = [s for s in scores_in(self._state.events.get()) if first <= s['image'] < image and s['health'] > HEALTH_LOST]
+        healthy = [s for s in scores_in(self._state.events.get())
+                   if first <= s['image'] < image and s['health'] is not None and s['health'] > HEALTH_LOST]
         for enough in (GOAL_GOOD, GOAL_RECOVERED):
             if good := [s['image'] for s in healthy if s['goal'] >= enough]:
                 return max(good) + 1
         return first
 
     def _decide(self, image: int, first: int, last: int, look: Look) -> bool:
+        if self._wants_first_look(image, first, last):
+            scene = self._scene(first)
+            busy = self._choose_picture(first, scene, look)
+            if scene.approved:
+                self._pending = None    # the next scene starts from what was written
+            return busy
         incident = self._incident
         if incident is not None:
             self._note_result(incident, look)

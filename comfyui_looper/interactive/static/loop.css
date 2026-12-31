@@ -29,7 +29,8 @@ main { flex: 1; display: grid; grid-template-columns: minmax(0, 1fr) 380px; }
 @media (hover: none) { #resize-handle { opacity: 0.6; } }
 
 /* Timeline */
-#timeline { position: relative; cursor: pointer; touch-action: none; user-select: none; border-radius: 6px; padding-bottom: 7px; }
+#timeline { position: relative; cursor: pointer; touch-action: pan-y;     /* a finger drags along it, and still scrolls the page */
+    user-select: none; border-radius: 6px; padding-bottom: 7px; }
 #timeline-scenes > * {
     height: 38px; padding: 0 8px; line-height: 38px; font-size: 12px; color: var(--muted);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis; border-radius: 3px;
@@ -180,7 +181,8 @@ progress::-moz-progress-bar { background: var(--accent); }
 @media (max-width: 999px) {
     main { grid-template-columns: minmax(0, 1fr); }
     .inspector { border-left: 0; border-top: 1px solid var(--line); }
-    #main-image { max-height: 62dvh; }
+    #main-image { max-height: 55svh; }      /* svh: the height left when the browser shows all of its bars */
+    body { padding-bottom: 72px; }      /* the last controls can scroll clear of a floating toolbar */
 }
 @media (max-width: 600px) {
     .topbar { padding: 8px 12px; gap: 4px 12px; }

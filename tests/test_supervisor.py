@@ -12,7 +12,7 @@ from PIL import Image
 from interactive.app_state import AppState
 from interactive.loop_state import LoopStatus
 from supervisor.corrections import CORRECTIONS, MORPH, choose, plan
-from supervisor.judge import Cancelled, Judge, JudgeConfig, JudgeError, make_sheet
+from supervisor.judge import Cancelled, Judge, JudgeConfig, JudgeError, make_look_sheet, make_sheet
 from supervisor.supervisor import Options, Supervisor, measure, scores_in
 from tests.conftest import FakeEngine
 
@@ -38,6 +38,8 @@ class FakeJudge:
         self.gate = threading.Event()
         self.gate.set()
         self.asking = threading.Event()
+        self.pictures = []          # (goal, beauty, new prompt) for each first picture; anything else is right
+        self.picture_questions = []
 
     def acquire(self, cancelled):
         self.log.append('acquire')
@@ -48,12 +50,17 @@ class FakeJudge:
         self.log.append('unload' if for_good else 'release')
 
     def ask(self, instructions, image, question, schema, cancelled):
+        if 'the picture for the scene' in question:
+            self.picture_questions.append(question)
+            goal, beauty, prompt = self.pictures.pop(0) if self.pictures else (9, 9, None)
+            return {'sees': 'a picture', 'wrong_or_missing': 'the hat', 'goal_match': goal, 'beauty': beauty, 'why': 'because',
+                    'prompt': prompt, 'avoid': None}
         self.questions.append(question)
         self.asking.set()
         while not self.gate.wait(0.01):
             if cancelled():
                 raise Cancelled()
-        number = int(question.split('latest is #')[-1].split('.')[0]) if 'sheet' in question else int(question.split('frame #')[1].split('.')[0])
+        number = int(question.split('latest frame, #')[-1].split('.')[0]) if 'latest frame, #' in question else int(question.split('frame #')[1].split('.')[0])
         score = self.scores.get(number, 9)
         if callable(score):
             score = score()
@@ -78,7 +85,7 @@ def supervised(make_loop, monkeypatch):
         draw = runner.engine.compute_iteration
         runner.engine.compute_iteration = lambda image, ls: draw(image, ls) and runner.picture
         if start:
-            runner.supervisor.start(Options(**{'every': 5, 'tries': 3, 'then': 'pause', **options}), by='person')
+            runner.supervisor.start(Options(**{'every': 5, 'tries': 3, 'then': 'pause', 'first_look': False, **options}), by='person')
         return runner
     return make
 
@@ -101,7 +108,7 @@ class TestWhenToLook:
         assert _checked(runner) == [5, 8, 13, 18]
         assert 'Scene goal: a cat\nThis scene covers frames 1-8.' in runner.judge.questions[0]
         assert 'Scene goal: a dog\nThis scene covers frames 9-19.' in runner.judge.questions[2]
-        assert 'frames [9, 11, 13]' in runner.judge.questions[2], "the sheet must not reach into the last scene"
+        assert 'frame, #13. Under it are frames [9, 11]' in runner.judge.questions[2], "the sheet must not reach into the last scene"
 
     def test_does_nothing_until_it_is_started(self, supervised):
         runner = supervised(start=False).finish()
@@ -141,6 +148,50 @@ class TestWhenToLook:
         assert detail > 6 and black == 0
         assert measure(Image.new('RGB', (64, 64), 'white')) == (0, 0)
         assert measure(Image.new('RGB', (64, 64), 'black')) == (0, 1)
+
+
+TWO_SCENES = [{'loop_iterations': 8, 'prompt': 'a cat', 'denoise_amt': 0.5, 'cfg': 7}, {'loop_iterations': 8, 'prompt': 'a dog'}]
+
+
+class TestFirstLook:
+    def _run(self, supervised, pictures=(), sections=TWO_SCENES, **options):
+        runner = supervised(sections=sections, start=False)
+        runner.judge.pictures = list(pictures)
+        runner.supervisor.start(Options(**{'every': 100, 'tries': 3, 'then': 'pause', **options}), by='person')
+        runner.finish()
+        assert runner.error is None and not runner.events('problem')
+        return runner
+
+    def test_is_on_unless_turned_off(self):
+        assert Options().first_look
+
+    def test_judges_the_picture_of_every_scene_and_goes_on_if_it_is_right(self, supervised):
+        runner = self._run(supervised)
+        assert [q.split('starts at frame #')[1].split('.')[0] for q in runner.judge.picture_questions] == ['1', '9']
+        assert not runner.events('restart') and [e.get('beauty') for e in runner.events('check')][:1] == [9]
+
+    def test_a_wrong_picture_is_drawn_again_from_a_better_prompt(self, supervised):
+        runner = self._run(supervised, pictures=[(4, 9, 'a black cat'), (9, 9, None)])
+        assert [e['image'] for e in runner.events('restart')] == [1]
+        assert 'Prompt: a black cat' in runner.judge.picture_questions[1]
+        prompts = [c.prompt for c in runner.engine.calls]
+        assert prompts[-9] == 'a black cat' and prompts[-1] == 'a dog', "the next scene keeps its own prompt"
+        assert runner.state.get_latest_image_index() == 16
+
+    def test_takes_the_best_picture_if_none_is_right(self, supervised):
+        runner = self._run(supervised, pictures=[(4, 9, 'one'), (7, 7, 'two'), (5, 5, 'three'), (3, 9, None)])
+        assert len(runner.events('restart')) == 4, "three more pictures, then back to the best one"
+        assert [c.prompt for c in runner.engine.calls][-9] == 'one', "that is what the second picture was drawn from"
+        assert len(runner.judge.picture_questions) == 5, "four for the first scene and one for the second"
+
+    def test_can_be_turned_off(self, supervised):
+        runner = self._run(supervised, pictures=[(1, 1, 'nope')], first_look=False)
+        assert not runner.judge.picture_questions and not runner.events('restart')
+
+    def test_leaves_flashes_alone(self, supervised):
+        runner = self._run(supervised, sections=[{**TWO_SCENES[0], 'loop_iterations': 3}, TWO_SCENES[1]])
+        assert [q.split('starts at frame #')[1].split('.')[0] for q in runner.judge.picture_questions] == ['4']
+
 
 
 class TestCorrecting:
@@ -419,9 +470,9 @@ class TestAcrossSessions:
         again.continue_from_log()
         now = again.describe()
         assert now['on'] != stopped
-        assert stopped or (now['every'], now['tries'], now['then']) == (7, 2, 'continue')
+        assert stopped or (now['every'], now['tries'], now['then'], now['first_look']) == (7, 2, 'continue', False)
 
-    @pytest.mark.parametrize('bad', [{'every': 2}, {'every': '9'}, {'tries': 0}, {'tries': True}, {'then': 'panic'}, {'speed': 1}])
+    @pytest.mark.parametrize('bad', [{'every': 2}, {'every': '9'}, {'tries': 0}, {'tries': True}, {'then': 'panic'}, {'speed': 1}, {'first_look': 'yes'}])
     def test_bad_options_are_refused(self, supervised, bad):
         with pytest.raises(ValueError):
             supervised().supervisor.with_defaults(bad)
@@ -664,6 +715,13 @@ class TestSharingTheCard:
         path.write_text('{"model": "muse"}')
         with pytest.raises(ValueError, match='needs a "url"'):
             JudgeConfig.load(str(path))
+
+    def test_look_sheet_shows_the_latest_frame_large(self):
+        colors = ['red', 'lime', 'blue', 'white']
+        sheet = make_look_sheet([(i, Image.new('RGB', (128, 64), c)) for i, c in enumerate(colors)])
+        assert sheet.size == (768, 384 + 128)
+        assert [sheet.getpixel((x, y)) for x, y in [(400, 200), (100, 450), (400, 450), (700, 450)]] == [
+            (255, 255, 255), (255, 0, 0), (0, 255, 0), (0, 0, 255)]
 
     def test_sheet_is_in_reading_order(self):
         colors = ['red', 'lime', 'blue', 'white']

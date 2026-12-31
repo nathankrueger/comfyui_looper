@@ -1,0 +1,428 @@
+{
+    // Neon Hollow, the big parade: eight characters, two moments each. Every character has its own
+    // material (spray paint, jazz poster, stained glass, oil paint, cut paper, clay, chrome, blacklight),
+    // its own colors and its own way to move, so that no scene looks like the one before.
+    "version": 1,
+    "morph": 8,
+    "all_settings": [
+        {
+            "loop_iterations": 32,
+            "goal": "Juno, a teal fox with headphones, in front of a wild graffiti wall",
+            "prompt": "(fox with teal fur:1.4) character, (big pink headphones:1.3), teal hooded jacket, holding a spray can, dripping graffiti alley, wild spray paint mural, paint splatter, street art, hot pink and turquoise, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "(orange fur:1.4), red fur, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "checkpoint": "sdXL_v10VAEFix.safetensors",
+            "denoise_steps": 28,
+            "denoise_amt": 0.55,
+            "cfg": 7,
+            "hold": 0.22,
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.5
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "rotate",
+                    "angle": "1.5*sin(0.5*(n-offset))"
+                },
+                {
+                    "name": "zoom_in",
+                    "zoom_amt": 0.025
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Juno, a teal fox with headphones, over a city, in clouds of exploding spray paint",
+            "prompt": "(fox with teal fur:1.4) character, (big pink headphones:1.3), leaping over city rooftops at night, trail of exploding spray paint clouds, wild graffiti street art, paint splatter, hot pink and turquoise, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "(orange fur:1.4), red fur, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.5
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "zoom_in_up",
+                    "zoom_amt": 0.035
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Otis, a green frog in a checked jacket, playing a golden saxophone on a jazz stage",
+            "prompt": "(green frog:1.4) character in a plaid jacket playing a (golden saxophone:1.3) on stage, crowded jazz club, brick arches, red velvet curtains, stage lamps, piano, (vintage jazz poster illustration:1.2), halftone dots, emerald green and amber and red, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "duplicate saxophone, purple, plain green background, empty background, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.3
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "rotate",
+                    "angle": "2.2*sin(0.4*(n-offset))"
+                },
+                {
+                    "name": "zoom_in",
+                    "zoom_amt": 0.015
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Otis, a green frog, among giant lily pads and lotus flowers, with gold swirling around",
+            "prompt": "(green frog:1.4) character playing a (golden saxophone:1.3), giant lily pads and lotus flowers, swamp at sunset, swirling golden ribbons of music filling the sky, fireflies, (vintage jazz poster illustration:1.2), halftone dots, emerald green and amber and red, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "duplicate saxophone, purple, plain green background, empty background, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.4
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "ripple",
+                    "amplitude": 3,
+                    "wavelength": 90,
+                    "phase": "0.6*n"
+                },
+                {
+                    "name": "zoom_in_down",
+                    "zoom_amt": 0.025
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Madame Coralline, a coral pink octopus, in glowing blue stained glass",
+            "prompt": "(coral pink octopus:1.4) opera singer, curling tentacles, holding a microphone, grand opera stage, (stained glass window:1.3), thick black lead lines, glowing jewel tones, sapphire blue and coral, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "human woman, face, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.3
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "spiral",
+                    "strength": "0.12*sin(0.3*(n-offset))"
+                },
+                {
+                    "name": "zoom_in",
+                    "zoom_amt": 0.02
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Madame Coralline, a coral pink octopus with huge golden eyes, close up, with swirling tentacles",
+            "prompt": "close-up portrait of a (coral pink octopus:1.4) with huge golden eyes, tentacles swirling into a spiral around the whole picture, waves of sound, bubbles, (stained glass:1.3), thick black lead lines, glowing jewel tones, sapphire blue and coral, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "human woman, church, chandelier, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.4
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "spiral",
+                    "strength": 0.12
+                },
+                {
+                    "name": "zoom_in",
+                    "zoom_amt": 0.02
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Chef Magma, a glowing lava golem in a white chef hat, at a cauldron in a volcano kitchen",
+            "prompt": "(lava golem chef:1.4), body of cracked black rock and glowing magma, white chef hat, stirring a cauldron, volcano kitchen, flying sparks, (thick oil paint:1.3), impasto brush strokes, crimson and molten gold, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "purple, blue, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.3
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "zoom_in_up",
+                    "zoom_amt": 0.03
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Chef Magma, a glowing lava golem, holding fireballs in front of an erupting volcano",
+            "prompt": "(lava golem chef:1.4), body of cracked black rock and glowing magma, white chef hat, juggling fireballs and flaming pans, erupting volcano, (thick oil paint:1.3), impasto brush strokes, crimson and molten gold, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "purple, blue, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.3
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "ripple",
+                    "amplitude": 4,
+                    "wavelength": 120,
+                    "phase": "0.6*n"
+                },
+                {
+                    "name": "zoom_in",
+                    "zoom_amt": 0.03
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Queen Selene, a giant white moth with ornate paper wings spread wide",
+            "prompt": "(giant white moth queen:1.4), ornate patterned wings spread wide, crown of moonlight, palace of lanterns, (paper cut art:1.3), layered paper, delicate cutouts, ice blue and pearl white and soft rose, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "human, dark, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.3
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "rotate",
+                    "angle": 1
+                },
+                {
+                    "name": "zoom_in",
+                    "zoom_amt": 0.02
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Queen Selene, a giant white moth, flying in front of the moon among a swarm of small moths",
+            "prompt": "(giant white moth queen:1.4) flying in front of a huge full moon, swarm of thousands of small paper moths, (paper cut art:1.3), layered paper, delicate cutouts, ice blue and pearl white and soft rose, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "human, dark, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.3
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "zoom_in_right",
+                    "zoom_amt": 0.03
+                },
+                {
+                    "name": "rotate",
+                    "angle": "-1.2*sin(0.3*(n-offset))"
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Sheriff Prickle, a green clay cactus with big eyes and a cowboy hat, in a canyon",
+            "prompt": "(green cactus character:1.4) with (big cartoon eyes:1.2) and a black mustache, wearing a cowboy hat and bow tie, wild west canyon behind, giant swirling striped sun, (claymation:1.2), plasticine, burnt orange and lime green and turquoise, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "human, house, plain background, empty background, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.4
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.7
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "rotate",
+                    "angle": "3*sin(0.9*(n-offset))"
+                },
+                {
+                    "name": "zoom_in",
+                    "zoom_amt": 0.02
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Sheriff Prickle, a clay cactus with big eyes and a huge red hat, in a swirling desert",
+            "prompt": "portrait of a (smiling cactus:1.4) with (big eyes:1.3), huge red cowboy hat, psychedelic desert canyon, melting striped sun, swirling clouds, (claymation:1.3), plasticine, burnt orange and lime green and turquoise, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "human, house, plain background, empty background, plant pot, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.5
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.7
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "wave",
+                    "strength": 3,
+                    "period": 160,
+                    "rate": 6
+                },
+                {
+                    "name": "zoom_in",
+                    "zoom_amt": 0.03
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Granny Volt, a chrome robot with round glasses, surrounded by electric blue sparks",
+            "prompt": "(old robot grandmother:1.4), chrome body, round glasses, hair bun of copper coils, knitting a glowing scarf of (lightning:1.2), living room full of tesla coils and vacuum tubes and patterned wallpaper, (chrome airbrush art:1.3), silver, electric blue and yellow, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "human, purple, yellow skin, yellow sweater, plain black background, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.4
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "zoom_in",
+                    "zoom_amt": 0.02
+                },
+                {
+                    "name": "rotate",
+                    "angle": "0.8*sin(2*(n-offset))"
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Granny Volt, a robot with round eyes, in the middle of a storm of yellow lightning",
+            "prompt": "(old robot grandmother:1.4) with round glasses and a bun of copper coils, huge ball of (lightning yarn:1.3) exploding, storm of electric threads, (chrome airbrush art:1.3), electric yellow and black and white, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "purple, pink, young woman, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.3
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "spiral",
+                    "strength": -0.14
+                },
+                {
+                    "name": "zoom_in",
+                    "zoom_amt": 0.035
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Bolo, a purple walrus with long tusks, among glowing planets",
+            "prompt": "(purple walrus:1.4) magician, big tusks, silver top hat, starry cape, conjuring glowing planets, (blacklight velvet poster:1.3), ultraviolet glow, cosmic nebula, violet and acid green, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "human, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.7
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "spiral",
+                    "strength": 0.1
+                },
+                {
+                    "name": "zoom_in",
+                    "zoom_amt": 0.025
+                }
+            ]
+        },
+        {
+            "loop_iterations": 32,
+            "goal": "Bolo, a purple walrus with tusks, inside a cosmic tunnel of planets",
+            "prompt": "(purple walrus:1.4) in a silver top hat, big tusks, riding a comet through a tunnel of planets and playing cards, (blacklight velvet poster:1.3), ultraviolet glow, cosmic nebula, violet and acid green, intricate patterns, highly detailed, masterpiece",
+            "neg_prompt": "human, text, watermark, logo, signature, blurry, flat color, plain background, black border, frame, human, person",
+            "loras": [
+                {
+                    "lora_path": "SDXL-PsyAI-v4.safetensors",
+                    "lora_strength": 0.7
+                },
+                {
+                    "lora_path": "detailer_v5.safetensors",
+                    "lora_strength": 0.8
+                }
+            ],
+            "transforms": [
+                {
+                    "name": "rotate",
+                    "angle": 1.8
+                },
+                {
+                    "name": "zoom_in",
+                    "zoom_amt": 0.045
+                }
+            ]
+        }
+    ]
+}

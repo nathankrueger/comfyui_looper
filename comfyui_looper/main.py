@@ -52,13 +52,14 @@ if __name__ == "__main__":
     group.add_argument('--rehearse', action='store_true', default=False, help='Before a long run: play every scene of -j in short, let the model tune each one, and save the result as a new workflow in data/user')
     group.add_argument('--every', type=int, help='Images between checks (default: 15 with SDXL, otherwise 25)')
     group.add_argument('--tries', type=int, help='Corrections to try before giving up on a scene (default: 3)')
+    group.add_argument('--first-look', action=argparse.BooleanOptionalAction, default=None, help='Judge the picture each scene grows out of, and have it drawn again until it is right (default: on)')
     group.add_argument('--then', choices=['pause', 'continue'], help='After that: pause and wait for you (default with -I), or continue with the best attempt (always without -I)')
     args = parser.parse_args()
 
     args.supervise |= args.rehearse
-    supervise = {name: getattr(args, name) for name in ('every', 'tries', 'then') if getattr(args, name) is not None}
+    supervise = {name: getattr(args, name) for name in ('every', 'tries', 'then', 'first_look') if getattr(args, name) is not None}
     if supervise and not args.supervise:
-        parser.error('--every, --tries and --then need --supervise')
+        parser.error('--every, --tries, --then and --first-look need --supervise')
     if args.supervise and not args.json_file:
         parser.error('--supervise needs -j/--json_file. Without one, turn it on in the browser.')
     if args.supervise and not args.interactive:
